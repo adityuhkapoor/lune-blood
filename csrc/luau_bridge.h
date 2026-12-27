@@ -49,6 +49,19 @@ int32_t lb_run_script(
     uint32_t flags
 );
 
+// Return code indicating the script hit an unimplemented API and should
+// transparently fall back to real upstream `lune` via execv.
+#define LB_RC_FALLBACK 199
+
+// Replace current process with `bin_path` and packed argv ([len:u32, bytes]...).
+// Only returns (non-zero) if execv fails.
+int32_t lb_execv(
+    const uint8_t* bin_path,
+    size_t bin_path_len,
+    const uint8_t* argv_packed,
+    size_t argv_packed_len
+);
+
 // Allocate/free a temporary C++ out-buffer when Blood wants to call lb_compile_source directly.
 uint64_t lb_buf_create(void);
 void lb_buf_destroy(uint64_t handle);

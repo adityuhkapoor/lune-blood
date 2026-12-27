@@ -1026,7 +1026,9 @@ local function serializeItemXml(inst, buf)
 end
 
 function roblox.serializePlace(dm, asXml: boolean?)
-	local _ = asXml
+	if not asXml then
+		if __lb_trigger_fallback then __lb_trigger_fallback("roblox.serializePlace binary") end
+	end
 	local buf = { '<roblox version="4">' }
 	for _, ch in ipairs(rawget(dm, "_children")) do
 		serializeItemXml(ch, buf)
@@ -1036,7 +1038,9 @@ function roblox.serializePlace(dm, asXml: boolean?)
 end
 
 function roblox.serializeModel(instances, asXml: boolean?)
-	local _ = asXml
+	if not asXml then
+		if __lb_trigger_fallback then __lb_trigger_fallback("roblox.serializeModel binary") end
+	end
 	local buf = { '<roblox version="4">' }
 	for _, inst in ipairs(instances) do
 		serializeItemXml(inst, buf)
@@ -1109,10 +1113,16 @@ local function parseXmlItems(xml: string)
 end
 
 function roblox.deserializeModel(contents: string)
+	if string.sub(contents, 1, 8) == "<roblox!" then
+		if __lb_trigger_fallback then __lb_trigger_fallback("roblox.deserializeModel binary") end
+	end
 	return parseXmlItems(contents)
 end
 
 function roblox.deserializePlace(contents: string)
+	if string.sub(contents, 1, 8) == "<roblox!" then
+		if __lb_trigger_fallback then __lb_trigger_fallback("roblox.deserializePlace binary") end
+	end
 	local dm = newInstance("DataModel")
 	dm.Name = "Place"
 	for _, inst in ipairs(parseXmlItems(contents)) do

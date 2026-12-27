@@ -94,9 +94,23 @@ This clones `luau-lang/luau` (`0.751`) into `third_party/luau/` (gitignored), co
 
 ### Install
 ```sh
+# Install lune-blood alongside any existing lune (default — does NOT touch `lune`)
 ./scripts/install.sh
+
+# Optional: replace `$INSTALL_DIR/lune` with a transparent drop-in shim
+# (backs up the previous `lune` to `lune.real` for automatic execv fallback)
+./scripts/install.sh --replace-path-shims
+
+# Restore the original `lune` binary at any time
+./scripts/install.sh --restore-path-shims
 ```
-Installs `lune-blood` to `~/.local/bin/lune-blood` (override via `INSTALL_DIR=...`). **Does not overwrite or modify any existing `lune` installation.**
+Installs `lune-blood` to `~/.local/bin/lune-blood` (override via `INSTALL_DIR=...`). By default, existing `lune` installations are untouched.
+
+### Transparent Drop-In Fallback
+When invoked as a drop-in replacement for `lune`, `lune-blood` guarantees deterministic compatibility by transparently calling POSIX `execv` into the upstream `lune` binary (discovered via `LUNE_BLOOD_REAL_BIN`, sibling `lune.real`, or `PATH` with self-recursion protection) whenever:
+- `LUNE_BLOOD_PASSTHROUGH=1` is set in the environment,
+- An upstream-only subcommand (`setup`, `build`, `repl`) is invoked, or
+- A script invokes an API not yet implemented natively (`net.serve`, `net.socket`, `process.create`, binary `.rbxl`/`.rbxm` serialization/deserialization, or unknown `@lune/*` modules).
 
 ### Usage
 ```sh
@@ -118,6 +132,8 @@ lune-blood cache clear
 - `LUNE_BLOOD_JIT=0` — disable native Luau CodeGen JIT
 - `LUNE_BLOOD_NO_CACHE=1` — bypass persistent BLAKE3 bytecode disk cache
 - `LUNE_BLOOD_CACHE_DIR=/path` — override bytecode cache directory
+- `LUNE_BLOOD_REAL_BIN=/path/to/lune` — explicit upstream `lune` binary used for transparent fallback
+- `LUNE_BLOOD_PASSTHROUGH=1` — bypass `lune-blood` and `execv` upstream `lune` directly
 
 ---
 

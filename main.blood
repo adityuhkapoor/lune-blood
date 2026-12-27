@@ -2,6 +2,101 @@ namespace lune_blood
 
 const VERSION: str = "0.1.0"
 const LUAU_VERSION: str = "0.751"
+const RC_FALLBACK: i32 = 199i32
+
+priv fn passthrough_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("LUNE_BLOOD_PASSTHROUGH") {
+        .Some(v) => v == "1" || v == "true" || v == "TRUE",
+        .None => false,
+    }
+}
+
+priv fn same_resolved_path(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let ra = try { std.sys.Fs.resolve(a)? } catch { std.sys.IoError { .. } => a.clone() }
+    let rb = try { std.sys.Fs.resolve(b)? } catch { std.sys.IoError { .. } => b.clone() }
+    ra == rb
+}
+
+// Discover an upstream `lune` binary without ever recursing into ourselves.
+pub fn find_real_lune() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let self_bin = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "" }
+
+    // 1. Explicit override via LUNE_BLOOD_REAL_BIN
+    match std.sys.Env.var("LUNE_BLOOD_REAL_BIN") {
+        .Some(p) => {
+            if !p.is_empty() && fs_is_file(p) && (self_bin.is_empty() || !same_resolved_path(p, self_bin)) {
+                return .Some(p)
+            }
+        }
+        .None => {}
+    }
+
+    // 2. Sibling `lune.real` created by `install.sh --replace-path-shims`
+    if !self_bin.is_empty() {
+        let dir_opt: Option<str> = try {
+            .Some(std.path.parent_in(std.path.host_flavor(), self_bin)?)
+        } catch {
+            std.NotFound => .None,
+        }
+        match dir_opt {
+            .Some(dir) => {
+                let sib = std.path.join(dir, "lune.real")
+                if fs_is_file(sib) && !same_resolved_path(sib, self_bin) {
+                    return .Some(sib)
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // 3. $HOME/.local/bin/lune.real
+    match std.sys.Env.var("HOME") {
+        .Some(home) => {
+            if !home.is_empty() {
+                let cand = std.path.join(home, ".local/bin/lune.real")
+                if fs_is_file(cand) && (self_bin.is_empty() || !same_resolved_path(cand, self_bin)) {
+                    return .Some(cand)
+                }
+            }
+        }
+        .None => {}
+    }
+
+    // 4. Scan PATH entries for any `lune` whose canonical path differs from self
+    match std.sys.Env.var("PATH") {
+        .Some(path_env) => {
+            let dirs = std.path.split_paths(path_env)
+            for d in dirs {
+                if !d.is_empty() {
+                    let cand = std.path.join(d, "lune")
+                    if fs_is_file(cand) && (self_bin.is_empty() || !same_resolved_path(cand, self_bin)) {
+                        return .Some(cand)
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+
+    .None
+}
+
+priv fn exec_fallback(argv: [str], reason: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, LuauBridge }
+{
+    match find_real_lune() {
+        .Some(real_bin) => {
+            let packed = pack_args(argv)
+            let _ = LuauBridge.execv(real_bin, packed)
+            std.sys.Stdio.eprintln("[ERROR] Failed to exec upstream lune at ${real_bin}")
+            std.sys.Process.exit(127u8)
+        }
+        .None => {
+            std.sys.Stdio.eprintln("[ERROR] ${reason}; set LUNE_BLOOD_REAL_BIN to enable transparent fallback to upstream lune")
+            std.sys.Process.exit(1u8)
+        }
+    }
+}
 
 priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let b = std.bytes.Bytes.with_capacity(512u64)
@@ -19,9 +114,11 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     b.push_str("  --no-cache       Bypass persistent BLAKE3 bytecode disk cache\n")
     b.push_str("  -j, --jobs N     Worker concurrency for `batch` (default: adaptive CPU cores)\n\n")
     b.push_str("ENVIRONMENT:\n")
-    b.push_str("  LUNE_BLOOD_JIT=0          Disable native codegen\n")
-    b.push_str("  LUNE_BLOOD_NO_CACHE=1     Disable bytecode disk cache\n")
-    b.push_str("  LUNE_BLOOD_CACHE_DIR=DIR  Override bytecode cache directory\n")
+    b.push_str("  LUNE_BLOOD_JIT=0           Disable native codegen\n")
+    b.push_str("  LUNE_BLOOD_NO_CACHE=1      Disable bytecode disk cache\n")
+    b.push_str("  LUNE_BLOOD_CACHE_DIR=DIR   Override bytecode cache directory\n")
+    b.push_str("  LUNE_BLOOD_REAL_BIN=PATH   Upstream lune binary for transparent fallback\n")
+    b.push_str("  LUNE_BLOOD_PASSTHROUGH=1   Always exec upstream lune directly\n")
     std.sys.Stdio.write_out(b.view_of())?
 }
 
@@ -214,11 +311,19 @@ pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host } {
         provide { LuauBridge } {
             let argv = std.os.args()
+            if passthrough_enabled() {
+                exec_fallback(argv, "LUNE_BLOOD_PASSTHROUGH=1 requested")
+                return
+            }
             if argv.is_empty() {
                 print_help()?
                 return
             }
             let cmd = argv[0]
+            if cmd == "setup" || cmd == "build" || cmd == "repl" {
+                exec_fallback(argv, "Subcommand '${cmd}' requires upstream lune")
+                return
+            }
             if cmd == "--version" || cmd == "-V" {
                 let jit_s = if LuauBridge.codegen_supported() != 0i32 { "jit" } else { "vm" }
                 std.sys.Stdio.write_out("lune-blood ${VERSION} (Luau ${LUAU_VERSION}, ${jit_s})\n")?
@@ -284,6 +389,10 @@ pub fn main() fails { std.sys.IoError } {
                             jit_enabled(no_jit),
                             !no_cache && cache_enabled()
                         )
+                        if rc == RC_FALLBACK {
+                            exec_fallback(argv, "Script uses an API delegated to upstream lune")
+                            return
+                        }
                         if rc != 0i32 {
                             std.sys.Process.exit(std.num.clamp(rc.to_i64(), 1i64, 255i64).to_u8())
                         }
@@ -325,6 +434,10 @@ pub fn main() fails { std.sys.IoError } {
                             jit_enabled(no_jit),
                             !no_cache && cache_enabled()
                         )
+                        if rc == RC_FALLBACK {
+                            exec_fallback(argv, "Eval uses an API delegated to upstream lune")
+                            return
+                        }
                         if rc != 0i32 {
                             std.sys.Process.exit(std.num.clamp(rc.to_i64(), 1i64, 255i64).to_u8())
                         }
@@ -379,6 +492,10 @@ pub fn main() fails { std.sys.IoError } {
                 i = i + 1u64
             }
             let rc = run_file_path(cmd, script_args, jit_enabled(false), cache_enabled())
+            if rc == RC_FALLBACK {
+                exec_fallback(argv, "Script uses an API delegated to upstream lune")
+                return
+            }
             if rc != 0i32 {
                 std.sys.Process.exit(std.num.clamp(rc.to_i64(), 1i64, 255i64).to_u8())
             }

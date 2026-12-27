@@ -13,6 +13,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -60,6 +61,7 @@ static inline uint32_t read_u32_le(const std::string& s, size_t off) {
 // ---------------------------------------------------------------------------
 static const char* kCtxKey = "__lune_blood_ctx";
 static const char* kExitSentinel = "__LUNE_BLOOD_EXIT__";
+static const char* kFallbackSentinel = "__LUNE_BLOOD_FALLBACK__";
 
 static double monotonic_now_sec() {
     using namespace std::chrono;
@@ -81,6 +83,7 @@ struct RuntimeCtx {
     bool jit_enabled = true;
     bool cache_enabled = true;
     bool exited = false;
+    bool fallback = false;
     int32_t exit_code = 0;
     std::string script_path;
     std::vector<std::string> script_args;
@@ -95,6 +98,16 @@ static RuntimeCtx* get_ctx(lua_State* L) {
     auto* ctx = reinterpret_cast<RuntimeCtx*>(lua_touserdata(L, -1));
     lua_pop(L, 1);
     return ctx;
+}
+
+static int l_trigger_fallback(lua_State* L) {
+    auto* ctx = get_ctx(L);
+    if (ctx) {
+        ctx->fallback = true;
+    }
+    lua_pushstring(L, kFallbackSentinel);
+    lua_error(L);
+    return 0;
 }
 
 static const char* const kDisabledBuiltins[] = { "typeof", nullptr };
@@ -810,6 +823,8 @@ static int open_lune_process(lua_State* L) {
     lua_setfield(L, -2, "exit");
     lua_pushcfunction(L, l_process_exec, "process.exec");
     lua_setfield(L, -2, "exec");
+    lua_pushcfunction(L, l_trigger_fallback, "process.create");
+    lua_setfield(L, -2, "create");
     return 1;
 }
 
@@ -1554,6 +1569,8 @@ static int open_lune_net(lua_State* L) {
         {"jsonDecode", l_net_jsonDecode},
         {"urlEncode", l_net_urlEncode},
         {"urlDecode", l_net_urlDecode},
+        {"serve", l_trigger_fallback},
+        {"socket", l_trigger_fallback},
         {nullptr, nullptr},
     };
     lua_newtable(L);
@@ -1787,7 +1804,7 @@ static int l_require(lua_State* L) {
         else if (sub == "net") pushed = open_lune_net(L);
         else if (sub == "task") pushed = open_lune_task(L);
         else if (sub == "roblox") pushed = lb_open_roblox(L);
-        else luaL_error(L, "Unknown built-in library: %s", mod.c_str());
+        else return l_trigger_fallback(L);
 
         if (pushed == 1) {
             int ref = lua_ref(L, -1);
@@ -1994,6 +2011,8 @@ int32_t lb_run_script(
     lua_setglobal(L, "tick");
     lua_pushcfunction(L, l_version, "version");
     lua_setglobal(L, "version");
+    lua_pushcfunction(L, l_trigger_fallback, "__lb_trigger_fallback");
+    lua_setglobal(L, "__lb_trigger_fallback");
 
     // Global `_G` table
     lua_newtable(L);
@@ -2033,8 +2052,8 @@ int32_t lb_run_script(
             drain_scheduler(&ctx);
         } else {
             const char* err = lua_tostring(entry_co, -1);
-            if (!ctx.exited) {
-                if (err && strcmp(err, kExitSentinel) != 0) {
+            if (!ctx.exited && !ctx.fallback) {
+                if (err && strcmp(err, kExitSentinel) != 0 && strcmp(err, kFallbackSentinel) != 0) {
                     fprintf(stderr, "%s\n", err);
                 }
                 rc = 1;
@@ -2047,12 +2066,42 @@ int32_t lb_run_script(
         rc = 1;
     }
 
-    if (ctx.exited) {
+    if (ctx.fallback) {
+        rc = LB_RC_FALLBACK;
+    } else if (ctx.exited) {
         rc = ctx.exit_code;
     }
 
     lua_close(L);
     return rc;
+}
+
+int32_t lb_execv(
+    const uint8_t* bin_path,
+    size_t bin_path_len,
+    const uint8_t* argv_packed,
+    size_t argv_packed_len
+) {
+    std::string bin(reinterpret_cast<const char*>(bin_path), bin_path_len);
+    std::string ap(reinterpret_cast<const char*>(argv_packed), argv_packed_len);
+    std::vector<std::string> args;
+    args.push_back(bin);
+    size_t off = 0;
+    while (off + 4 <= ap.size()) {
+        uint32_t alen = read_u32_le(ap, off);
+        off += 4;
+        if (off + alen > ap.size()) break;
+        args.emplace_back(ap.data() + off, alen);
+        off += alen;
+    }
+    std::vector<char*> cargv;
+    cargv.reserve(args.size() + 1);
+    for (auto& a : args) {
+        cargv.push_back(const_cast<char*>(a.c_str()));
+    }
+    cargv.push_back(nullptr);
+    execv(bin.c_str(), cargv.data());
+    return 127;
 }
 
 } // extern "C"
