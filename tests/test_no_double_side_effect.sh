@@ -142,4 +142,21 @@ if [ "$COUNT3" != "3" ]; then
     exit 1
 fi
 echo "PASS Test 3: transitive require() pre-scanner routed net.serve up front before line 1 (delta=+1)"
+
+# --- Test 4: @lune/roblox pre-routed before line 1 (no silent nil property reads) ---
+cat > "$TMP_DIR/t4_roblox.luau" <<EOF
+local net = require("@lune/net")
+local roblox = require("@lune/roblox")
+net.request({ url = "http://127.0.0.1:$PORT/count", method = "POST", body = "rbx" })
+local mp = roblox.Instance.new("MeshPart")
+assert(mp.Color ~= nil)
+EOF
+
+LUNE_BLOOD_REAL_BIN="$FAKE_UPSTREAM" "$BIN" run "$TMP_DIR/t4_roblox.luau"
+COUNT4="$(tr -d ' \n' < "$COUNT_FILE")"
+if [ "$COUNT4" != "4" ]; then
+    echo "FAIL Test 4: expected cumulative POST count=4 (+1 only), got $COUNT4" >&2
+    exit 1
+fi
+echo "PASS Test 4: @lune/roblox pre-routed before line 1 (delta=+1)"
 echo "ALL_NO_DOUBLE_SIDE_EFFECT_TESTS=PASS"
