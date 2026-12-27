@@ -50,8 +50,18 @@ int32_t lb_run_script(
 );
 
 // Return code indicating the script hit an unimplemented API and should
-// transparently fall back to real upstream `lune` via execv.
+// transparently fall back to real upstream `lune` via execv (ONLY when no
+// side effects have occurred yet).
 #define LB_RC_FALLBACK 199
+// Return code indicating the script hit an unimplemented API AFTER side effects
+// already occurred; fallback is refused so mutations are never duplicated.
+#define LB_RC_FALLBACK_BLOCKED 198
+
+// Mark/query whether the currently running Luau script has performed a host
+// side effect (non-GET HTTP, filesystem write/copy/move/remove, process.exec,
+// or stdin read). Thread-local to support concurrent `batch` workers.
+void lb_mark_side_effect(void);
+int32_t lb_had_side_effect(void);
 
 // Replace current process with `bin_path` and packed argv ([len:u32, bytes]...).
 // Only returns (non-zero) if execv fails.

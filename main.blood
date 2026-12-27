@@ -3,6 +3,7 @@ namespace lune_blood
 const VERSION: str = "0.1.0"
 const LUAU_VERSION: str = "0.751"
 const RC_FALLBACK: i32 = 199i32
+const RC_FALLBACK_BLOCKED: i32 = 198i32
 
 priv fn passthrough_enabled() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("LUNE_BLOOD_PASSTHROUGH") {
@@ -163,6 +164,151 @@ priv fn compile_or_cached_in(src: [u8], use_cache: bool, cdir: str) -> (Vec<u8>,
         cache_put_in(cdir, opt, dbg, src, bc_vec)
     }
     (move bc_vec, rc == 0i32)
+}
+
+priv fn is_known_lune_builtin(name: str) -> bool {
+    name == "fs"
+        || name == "process"
+        || name == "serde"
+        || name == "luau"
+        || name == "stdio"
+        || name == "datetime"
+        || name == "regex"
+        || name == "net"
+        || name == "task"
+        || name == "roblox"
+}
+
+priv fn extract_require_strings(src: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = src.len()
+    let i: u64 = 0u64
+    while i + 9u64 < n {
+        if src.byte(i) == 114u8 && src[i..i + 7u64] == "require" {
+            let j = i + 7u64
+            while j < n && (src.byte(j) == 32u8 || src.byte(j) == 9u8) { j = j + 1u64 }
+            if j < n && src.byte(j) == 40u8 {
+                j = j + 1u64
+                while j < n && (src.byte(j) == 32u8 || src.byte(j) == 9u8) { j = j + 1u64 }
+            }
+            if j < n && (src.byte(j) == 34u8 || src.byte(j) == 39u8) {
+                let q = src.byte(j)
+                let start = j + 1u64
+                let k = start
+                while k < n && src.byte(k) != q && src.byte(k) != 10u8 {
+                    k = k + 1u64
+                }
+                if k < n && src.byte(k) == q && k > start {
+                    out.push(src[start..k].clone())
+                }
+                i = k + 1u64
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn source_needs_upstream_reason(src: str) -> Option<str> {
+    if src.contains("process.create")
+        || src.contains("process[\"create\"]")
+        || src.contains("process['create']")
+    {
+        return .Some("process.create requires upstream lune")
+    }
+    if src.contains("net.serve")
+        || src.contains("net[\"serve\"]")
+        || src.contains("net['serve']")
+    {
+        return .Some("net.serve requires upstream lune")
+    }
+    if src.contains("net.socket")
+        || src.contains("net[\"socket\"]")
+        || src.contains("net['socket']")
+    {
+        return .Some("net.socket requires upstream lune")
+    }
+    if src.contains("deserializePlace") || src.contains("serializePlace") {
+        if !src.contains(".rbxlx") {
+            return .Some("binary roblox place serialization requires upstream lune")
+        }
+    }
+    if (src.contains("deserializeModel") || src.contains("serializeModel"))
+        && (src.contains(".rbxm\"") || src.contains(".rbxm'"))
+    {
+        return .Some("binary roblox model serialization requires upstream lune")
+    }
+    let reqs = extract_require_strings(src)
+    for r in reqs {
+        if r.starts_with("@lune/") {
+            let sub = r[6..r.len()].clone()
+            if !is_known_lune_builtin(sub) {
+                return .Some("builtin '${r}' requires upstream lune")
+            }
+        }
+    }
+    .None
+}
+
+priv fn scan_graph_needs_upstream(
+    entry_path: str,
+    entry_src: str,
+    mut visited: Set<str>,
+    depth: u64
+) -> Option<str>
+    needs { std.sys.Fs }
+{
+    if source_needs_upstream_reason(entry_src) is .Some(reason) {
+        return .Some(reason)
+    }
+    if depth >= 16u64 {
+        return .None
+    }
+    let reqs = extract_require_strings(entry_src)
+    for r in reqs {
+        if r.starts_with("@lune/") { continue }
+        let res_opt: Option<str> = try {
+            .Some(resolve_require(entry_path, r)?)
+        } catch {
+            std.NotFound => .None
+        }
+        if res_opt is .Some(target) {
+            if visited.contains(target) { continue }
+            let _ = visited.insert(target.clone())
+            let sub_src_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(target)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+                std.Malformed { .. } => .None
+            }
+            if sub_src_opt is .Some(sub_src) {
+                if scan_graph_needs_upstream(target, sub_src, mut visited, depth + 1u64) is .Some(reason) {
+                    return .Some(reason)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn prescan_file_needs_upstream(script_arg: str) -> Option<str>
+    needs { std.sys.Fs }
+{
+    let resolved = try {
+        resolve_entry_script(script_arg)?
+    } catch {
+        std.NotFound => { return .None }
+    }
+    let src = try {
+        std.sys.Fs.read_text(resolved)?
+    } catch {
+        std.sys.IoError { .. } => { return .None }
+        std.Malformed { .. } => { return .None }
+    }
+    let visited = Set.new<str>()
+    let _ = visited.insert(resolved.clone())
+    scan_graph_needs_upstream(resolved, src, mut visited, 0u64)
 }
 
 pub fn run_file_path_in(
@@ -383,6 +529,10 @@ pub fn main() fails { std.sys.IoError } {
                 }
                 match script_opt {
                     .Some(script_path) => {
+                        if prescan_file_needs_upstream(script_path) is .Some(reason) {
+                            exec_fallback(argv, reason)
+                            return
+                        }
                         let rc = run_file_path(
                             script_path,
                             script_args,
@@ -392,6 +542,9 @@ pub fn main() fails { std.sys.IoError } {
                         if rc == RC_FALLBACK {
                             exec_fallback(argv, "Script uses an API delegated to upstream lune")
                             return
+                        }
+                        if rc == RC_FALLBACK_BLOCKED {
+                            std.sys.Process.exit(2u8)
                         }
                         if rc != 0i32 {
                             std.sys.Process.exit(std.num.clamp(rc.to_i64(), 1i64, 255i64).to_u8())
@@ -428,6 +581,10 @@ pub fn main() fails { std.sys.IoError } {
                 }
                 match code_opt {
                     .Some(code) => {
+                        if source_needs_upstream_reason(code) is .Some(reason) {
+                            exec_fallback(argv, reason)
+                            return
+                        }
                         let rc = run_eval_code(
                             code,
                             script_args,
@@ -437,6 +594,9 @@ pub fn main() fails { std.sys.IoError } {
                         if rc == RC_FALLBACK {
                             exec_fallback(argv, "Eval uses an API delegated to upstream lune")
                             return
+                        }
+                        if rc == RC_FALLBACK_BLOCKED {
+                            std.sys.Process.exit(2u8)
                         }
                         if rc != 0i32 {
                             std.sys.Process.exit(std.num.clamp(rc.to_i64(), 1i64, 255i64).to_u8())
@@ -491,10 +651,17 @@ pub fn main() fails { std.sys.IoError } {
                 script_args.push(argv[i].clone())
                 i = i + 1u64
             }
+            if prescan_file_needs_upstream(cmd) is .Some(reason) {
+                exec_fallback(argv, reason)
+                return
+            }
             let rc = run_file_path(cmd, script_args, jit_enabled(false), cache_enabled())
             if rc == RC_FALLBACK {
                 exec_fallback(argv, "Script uses an API delegated to upstream lune")
                 return
+            }
+            if rc == RC_FALLBACK_BLOCKED {
+                std.sys.Process.exit(2u8)
             }
             if rc != 0i32 {
                 std.sys.Process.exit(std.num.clamp(rc.to_i64(), 1i64, 255i64).to_u8())
