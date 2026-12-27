@@ -1,0 +1,25 @@
+namespace lune_blood
+
+extern service LuauBridge {
+    fn outbuf_set(handle: u64, data: [u8]) = "lb_outbuf_set"
+    fn outbuf_append(handle: u64, data: [u8]) = "lb_outbuf_append"
+    fn codegen_supported() -> i32 = "lb_codegen_supported"
+    fn compile_source(
+        src: [u8],
+        opt_level: i32,
+        debug_level: i32,
+        coverage_level: i32,
+        out_handle: u64
+    ) -> i32 = "lb_compile_source"
+    fn run_script(
+        chunk_name: [u8],
+        script_path: [u8],
+        code: [u8],
+        args_packed: [u8],
+        flags: u32
+    ) -> i32 = "lb_run_script"
+    fn buf_create() -> u64 = "lb_buf_create"
+    fn buf_destroy(handle: u64) = "lb_buf_destroy"
+    fn buf_len(handle: u64) -> u64 = "lb_buf_len"
+    fn buf_copy(handle: u64, mut dst: [u8]) -> u64 = "lb_buf_copy"
+}

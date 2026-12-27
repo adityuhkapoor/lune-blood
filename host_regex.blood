@@ -1,0 +1,130 @@
+namespace lune_blood
+
+// Native Blood @lune/regex implementation backed by Blood's native `regex` package.
+
+priv fn compile_rx(pattern: str) -> regex.Matcher fails { std.Malformed } {
+    try {
+        regex.Matcher.compile(pattern, regex.CompileOptions {})?
+    } catch {
+        regex.Refused { .. } => { fail std.Malformed { at: 0u64 } }
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1u64
+    }
+    out.push_byte('"')
+}
+
+pub fn rx_validate(pattern: str) fails { std.Malformed } {
+    let _ = compile_rx(pattern)?
+}
+
+pub fn rx_is_match(pattern: str, text: str) -> bool fails { std.Malformed } {
+    let m = compile_rx(pattern)?
+    regex.is_match(m, text)
+}
+
+pub fn rx_find_json(pattern: str, text: str) -> str fails { std.Malformed } {
+    let m = compile_rx(pattern)?
+    match regex.find(m, text) {
+        .Some(sp) => {
+            let matched: view str = text[sp.lo..sp.hi]
+            let out = std.bytes.Bytes.with_capacity(matched.len() + 64u64)
+            // Luau string indices are 1-based inclusive [start, finish]
+            let start_1 = sp.lo + 1u64
+            let finish_1 = sp.hi
+            out.push_str("{\"start\":${start_1},\"finish\":${finish_1},\"text\":")
+            push_json_str(mut out, matched.clone())
+            out.push_byte('}')
+            out.to_str()?
+        }
+        .None => "",
+    }
+}
+
+pub fn rx_captures_json(pattern: str, text: str) -> str fails { std.Malformed } {
+    let m = compile_rx(pattern)?
+    match m.captures(text) {
+        .Some(caps) => {
+            let out = std.bytes.Bytes.with_capacity(128u64)
+            out.push_byte('[')
+            let n = caps.len()
+            let i: u64 = 0u64
+            while i < n {
+                if i > 0u64 { out.push_byte(',') }
+                match caps.get(i) {
+                    .Some(sp) => {
+                        let matched: view str = text[sp.lo..sp.hi]
+                        let start_1 = sp.lo + 1u64
+                        let finish_1 = sp.hi
+                        out.push_str("{\"start\":${start_1},\"finish\":${finish_1},\"text\":")
+                        push_json_str(mut out, matched.clone())
+                        out.push_byte('}')
+                    }
+                    .None => out.push_str("null"),
+                }
+                i = i + 1u64
+            }
+            out.push_byte(']')
+            out.to_str()?
+        }
+        .None => "",
+    }
+}
+
+pub fn rx_replace(pattern: str, repl: str, all: bool, text: str) -> str fails { std.Malformed } {
+    let m = compile_rx(pattern)?
+    let out = std.bytes.Bytes.with_capacity(text.len() + 32u64)
+    let pos: u64 = 0u64
+    let text_len = text.len()
+    let replaced_once = false
+    while pos <= text_len {
+        if !all && replaced_once {
+            break
+        }
+        match regex.find_at(m, text, pos) {
+            .Some(sp) => {
+                if sp.lo > pos {
+                    let prefix: view str = text[pos..sp.lo]
+                    out.push_str(prefix)
+                }
+                out.push_str(repl)
+                replaced_once = true
+                if sp.hi > sp.lo {
+                    pos = sp.hi
+                } else {
+                    if sp.hi < text_len {
+                        let ch: view str = text[sp.hi..(sp.hi + 1u64)]
+                        out.push_str(ch)
+                    }
+                    pos = sp.hi + 1u64
+                }
+            }
+            .None => { break }
+        }
+    }
+    if pos < text_len {
+        let tail: view str = text[pos..text_len]
+        out.push_str(tail)
+    }
+    out.to_str()?
+}

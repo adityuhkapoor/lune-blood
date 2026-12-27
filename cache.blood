@@ -1,0 +1,174 @@
+namespace lune_blood
+
+// Persistent BLAKE3 content-addressed Luau bytecode disk cache.
+// Keyed on (format_version, opt_level, debug_level, source_bytes) so unchanged
+// modules never pay Luau AST parse + bytecode compile cost across runs.
+
+const CACHE_PREFIX: str = "lune-blood-bc-v2-luau0751\0"
+
+pub fn cache_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("LUNE_BLOOD_NO_CACHE") {
+        .Some(v) => !(v == "1" || v == "true" || v == "TRUE"),
+        .None => true,
+    }
+}
+
+pub fn cache_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("LUNE_BLOOD_CACHE_DIR") {
+        .Some(d) => {
+            if !d.is_empty() { return d }
+        }
+        .None => {}
+    }
+    match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(xdg) => {
+            if !xdg.is_empty() { return std.path.join(xdg, "lune-blood/bc-v1") }
+        }
+        .None => {}
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => {
+            if !home.is_empty() { return std.path.join(home, ".cache/lune-blood/bc-v1") }
+        }
+        .None => {}
+    }
+    "/tmp/lune-blood-cache/bc-v1"
+}
+
+pub fn cache_key(opt_level: u8, debug_level: u8, src: [u8]) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(CACHE_PREFIX)
+    let hdr: [u8; 2] = [opt_level, debug_level]
+    h.update(hdr)
+    h.update(src)
+    let digest = h.finish()
+    std.enc.hex_32(digest)
+}
+
+priv fn shard_two(key: str) -> str {
+    let b: [u8] = key
+    let out = std.bytes.Bytes.with_capacity(2u64)
+    if b.len() >= 2u64 {
+        out.push_byte(b[0])
+        out.push_byte(b[1])
+    } else {
+        out.push_str("00")
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "00" }
+}
+
+pub fn cache_entry_path(dir: str, key: str) -> str {
+    let shard = shard_two(key)
+    let sub = std.path.join(dir, shard)
+    std.path.join(sub, "${key}.lbc")
+}
+
+pub fn cache_get_in(dir: str, opt_level: u8, debug_level: u8, src: [u8]) -> Option<Vec<u8>>
+    needs { std.sys.Fs }
+{
+    let key = cache_key(opt_level, debug_level, src)
+    let p = cache_entry_path(dir, key)
+    try {
+        let data = std.sys.Fs.read(p)?
+        if data.is_empty() {
+            .None
+        } else {
+            .Some(move data)
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+pub fn cache_put_in(dir: str, opt_level: u8, debug_level: u8, src: [u8], bytecode: [u8])
+    needs { std.sys.Fs, std.sys.Process }
+{
+    if bytecode.is_empty() {
+        return
+    }
+    let key = cache_key(opt_level, debug_level, src)
+    let shard = shard_two(key)
+    let sub = std.path.join(dir, shard)
+    let dst = std.path.join(sub, "${key}.lbc")
+    let pid = std.sys.Process.pid()
+    let tmp = std.path.join(sub, ".tmp-${key}-${pid}.lbc")
+    try {
+        std.sys.Fs.make_dir_all(sub)?
+        fs_write_file(tmp, bytecode)?
+        std.sys.Fs.rename(tmp, dst)?
+    } catch {
+        std.sys.IoError { .. } => {
+            try { std.sys.Fs.remove(tmp)? } catch { std.sys.IoError { .. } => {} }
+        }
+    }
+}
+
+pub fn cache_get(opt_level: u8, debug_level: u8, src: [u8]) -> Option<Vec<u8>>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    if !cache_enabled() {
+        return .None
+    }
+    cache_get_in(cache_dir(), opt_level, debug_level, src)
+}
+
+pub fn cache_put(opt_level: u8, debug_level: u8, src: [u8], bytecode: [u8])
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    if !cache_enabled() {
+        return
+    }
+    cache_put_in(cache_dir(), opt_level, debug_level, src, bytecode)
+}
+
+pub struct CacheStats {
+    dir: str
+    entries: u64
+    bytes: u64
+}
+
+pub fn cache_stats() -> CacheStats needs { std.sys.Env, std.sys.Fs } {
+    let dir = cache_dir()
+    let entries: u64 = 0u64
+    let bytes: u64 = 0u64
+    try {
+        let shards = std.sys.Fs.list(dir)?
+        for sh in shards {
+            if sh.kind == std.sys.FileKind.Dir {
+                let sub = std.path.join(dir, sh.name)
+                try {
+                    let files = std.sys.Fs.list(sub)?
+                    for f in files {
+                        if f.kind == std.sys.FileKind.File && f.name.ends_with(".lbc") {
+                            entries = entries + 1u64
+                            let fp = std.path.join(sub, f.name)
+                            try {
+                                let st = std.sys.Fs.stat(fp)?
+                                bytes = bytes + st.len
+                            } catch {
+                                std.sys.IoError { .. } => {}
+                            }
+                        }
+                    }
+                } catch {
+                    std.sys.IoError { .. } => {}
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+    CacheStats { dir: dir, entries: entries, bytes: bytes }
+}
+
+pub fn cache_clear() -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let st = cache_stats()
+    try {
+        if std.sys.Fs.exists(st.dir)? {
+            std.sys.Fs.remove_tree(st.dir)?
+        }
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+    st.entries
+}

@@ -1,0 +1,332 @@
+namespace lune_blood
+
+// Native Blood @lune/serde implementation:
+// - JSON pretty formatting via std.json
+// - TOML decode/encode via Blood's native `toml` package + TOML emitter
+// - YAML decode/encode (clean subset covering config/data documents)
+// - Compression/decompression: gzip, zlib, zstd via std.compress.*
+// - Hashing & HMAC: md5, sha1, sha256, sha384, sha512, sha3_224/256/384/512, blake3
+
+pub fn serde_json_pretty(input: str) -> str fails { std.json.Bad } {
+    std.json.format_pretty(input)?
+}
+
+pub fn serde_toml_to_json(input: str) -> str fails { toml.Error } {
+    let v = toml.parse(input)?
+    toml.encode_json(v, false)
+}
+
+priv fn push_toml_scalar(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        std.json.Value.Null => out.push_str("\"\""),
+        std.json.Value.Bool { value } => {
+            if value { out.push_str("true") } else { out.push_str("false") }
+        }
+        std.json.Value.Number { .. } => {
+            out.push_str(v.encode())
+        }
+        std.json.Value.Str { value } => {
+            toml.write_toml_basic_str(mut out, value)
+        }
+        std.json.Value.List { items } => {
+            out.push_byte('[')
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push_str(", ") }
+                push_toml_scalar(mut out, items[i].clone())
+                i = i + 1u64
+            }
+            out.push_byte(']')
+        }
+        std.json.Value.Object { keys, values } => {
+            out.push_str("{ ")
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if i > 0u64 { out.push_str(", ") }
+                toml.write_toml_key_seg(mut out, keys[i])
+                out.push_str(" = ")
+                push_toml_scalar(mut out, values[i].clone())
+                i = i + 1u64
+            }
+            out.push_str(" }")
+        }
+    }
+}
+
+priv fn emit_toml_table(mut out: std.bytes.Bytes, prefix: str, obj: std.json.Value) {
+    match obj {
+        std.json.Value.Object { keys, values } => {
+            // Emit non-table entries first
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if !values[i].is_object() {
+                    toml.write_toml_key_seg(mut out, keys[i])
+                    out.push_str(" = ")
+                    push_toml_scalar(mut out, values[i].clone())
+                    out.push_byte('\n')
+                }
+                i = i + 1u64
+            }
+            // Then emit nested table sections
+            let j: u64 = 0u64
+            while j < keys.len() {
+                if values[j].is_object() {
+                    let next_prefix = if prefix.is_empty() {
+                        keys[j].clone()
+                    } else {
+                        "${prefix}.${keys[j]}"
+                    }
+                    if !out.is_empty() {
+                        out.push_byte('\n')
+                    }
+                    out.push_byte('[')
+                    out.push_str(next_prefix)
+                    out.push_str("]\n")
+                    emit_toml_table(mut out, next_prefix, values[j].clone())
+                }
+                j = j + 1u64
+            }
+        }
+        _ => {
+            push_toml_scalar(mut out, obj)
+            out.push_byte('\n')
+        }
+    }
+}
+
+pub fn serde_json_to_toml(input: str) -> str fails { std.json.Bad, std.Malformed } {
+    let v = std.json.Value.parse(input)?
+    let out = std.bytes.Bytes.with_capacity(input.len() + 64u64)
+    emit_toml_table(mut out, "", v)
+    out.to_str()?
+}
+
+priv fn push_yaml_indent(mut out: std.bytes.Bytes, depth: u64) {
+    let i: u64 = 0u64
+    while i < depth {
+        out.push_str("  ")
+        i = i + 1u64
+    }
+}
+
+priv fn emit_yaml_value(mut out: std.bytes.Bytes, v: std.json.Value, depth: u64) {
+    match v {
+        std.json.Value.Null => out.push_str("null"),
+        std.json.Value.Bool { value } => {
+            if value { out.push_str("true") } else { out.push_str("false") }
+        }
+        std.json.Value.Number { .. } => out.push_str(v.encode()),
+        std.json.Value.Str { value } => {
+            if value.is_empty() || value.contains("\n") || value.contains(":") || value.contains("#") || value == "true" || value == "false" || value == "null" {
+                out.push_str(v.encode())
+            } else {
+                out.push_str(value)
+            }
+        }
+        std.json.Value.List { items } => {
+            if items.len() == 0u64 {
+                out.push_str("[]")
+            } else {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    if i > 0u64 {
+                        out.push_byte('\n')
+                        push_yaml_indent(mut out, depth)
+                    }
+                    out.push_str("- ")
+                    emit_yaml_value(mut out, items[i].clone(), depth + 1u64)
+                    i = i + 1u64
+                }
+            }
+        }
+        std.json.Value.Object { keys, values } => {
+            if keys.len() == 0u64 {
+                out.push_str("{}")
+            } else {
+                let i: u64 = 0u64
+                while i < keys.len() {
+                    if i > 0u64 {
+                        out.push_byte('\n')
+                        push_yaml_indent(mut out, depth)
+                    }
+                    out.push_str(keys[i])
+                    if values[i].is_object() || values[i].is_array() {
+                        out.push_str(":\n")
+                        push_yaml_indent(mut out, depth + 1u64)
+                        emit_yaml_value(mut out, values[i].clone(), depth + 1u64)
+                    } else {
+                        out.push_str(": ")
+                        emit_yaml_value(mut out, values[i].clone(), depth + 1u64)
+                    }
+                    i = i + 1u64
+                }
+            }
+        }
+    }
+}
+
+pub fn serde_json_to_yaml(input: str) -> str fails { std.json.Bad, std.Malformed } {
+    let v = std.json.Value.parse(input)?
+    let out = std.bytes.Bytes.with_capacity(input.len() + 64u64)
+    emit_yaml_value(mut out, v, 0u64)
+    out.push_byte('\n')
+    out.to_str()?
+}
+
+// Simple, fast YAML-to-JSON decoder handling mappings, scalars, comments, and JSON-compatible inline YAML.
+pub fn serde_yaml_to_json(input: str) -> str fails { std.Malformed } {
+    let trimmed = input.trim()
+    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+        return trimmed
+    }
+    let lines = input.lines()
+    let out = std.bytes.Bytes.with_capacity(input.len() + 64u64)
+    out.push_byte('{')
+    let first = true
+    for raw_line in lines {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") || line == "---" || line == "..." {
+            continue
+        }
+        let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound => .None }
+        match colon_opt {
+            .Some(idx) => {
+                let k_view: view str = line[0..idx]
+                let v_view: view str = line[(idx + 1u64)..line.len()]
+                let k = k_view.trim()
+                let v = v_view.trim()
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_byte('"')
+                out.push_str(k)
+                out.push_str("\":")
+                if v.is_empty() || v == "null" || v == "~" {
+                    out.push_str("null")
+                } else if v == "true" || v == "false" || v.starts_with("[") || v.starts_with("{") || v.starts_with("\"") {
+                    out.push_str(v)
+                } else {
+                    let is_num = try {
+                        let _ = std.num.parse_f64(v)?
+                        true
+                    } catch {
+                        std.Malformed { .. } => false,
+                    }
+                    if is_num {
+                        out.push_str(v)
+                    } else if v.starts_with("'") && v.ends_with("'") && v.len() >= 2u64 {
+                        let inner: view str = v[1..(v.len() - 1u64)]
+                        out.push_byte('"')
+                        out.push_str(inner)
+                        out.push_byte('"')
+                    } else {
+                        out.push_byte('"')
+                        out.push_str(v)
+                        out.push_byte('"')
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    out.push_byte('}')
+    out.to_str()?
+}
+
+pub fn serde_compress(fmt: str, level: i32, data: [u8]) -> Vec<u8> fails { std.Malformed } {
+    if fmt == "gzip" {
+        if level >= 0i32 && level <= 9i32 {
+            std.compress.gzip.compress_level(data, level.to_u8())
+        } else {
+            std.compress.gzip.compress(data)
+        }
+    } else if fmt == "zlib" {
+        if level >= 0i32 && level <= 9i32 {
+            std.compress.deflate.deflate_zlib_level(data, level.to_u8())
+        } else {
+            std.compress.deflate.deflate_zlib(data)
+        }
+    } else if fmt == "zstd" {
+        std.compress.zstd.compress(data)
+    } else {
+        fail std.Malformed { at: 0u64 }
+    }
+}
+
+pub fn serde_decompress(fmt: str, data: [u8]) -> Vec<u8> fails { std.Malformed } {
+    let max_out: u64 = 256u64 * 1024u64 * 1024u64
+    if fmt == "gzip" {
+        try {
+            std.compress.gzip.decompress(data, max_out)?
+        } catch {
+            _ => { fail std.Malformed { at: 0u64 } }
+        }
+    } else if fmt == "zlib" {
+        try {
+            std.compress.deflate.inflate_zlib(data, std.compress.deflate.Options { max_out: max_out })?
+        } catch {
+            _ => { fail std.Malformed { at: 0u64 } }
+        }
+    } else if fmt == "zstd" {
+        try {
+            std.compress.zstd.decompress(data, max_out)?
+        } catch {
+            _ => { fail std.Malformed { at: 0u64 } }
+        }
+    } else {
+        fail std.Malformed { at: 0u64 }
+    }
+}
+
+pub fn serde_hash(algo: str, data: [u8]) -> str fails { std.Malformed } {
+    if algo == "md5" {
+        let d = std.crypto.md5(data)
+        std.enc.hex_str(d)
+    } else if algo == "sha1" {
+        let d = std.crypto.sha1(data)
+        std.enc.hex_str(d)
+    } else if algo == "sha256" {
+        let d = std.crypto.sha256(data)
+        std.enc.hex_str(d)
+    } else if algo == "sha384" {
+        let d = std.crypto.sha384(data)
+        std.enc.hex_str(d)
+    } else if algo == "sha512" {
+        let d = std.crypto.sha512(data)
+        std.enc.hex_str(d)
+    } else if algo == "sha3-224" || algo == "sha3_224" {
+        let d = std.crypto.sha3_224(data)
+        std.enc.hex_str(d)
+    } else if algo == "sha3-256" || algo == "sha3_256" {
+        let d = std.crypto.sha3_256(data)
+        std.enc.hex_str(d)
+    } else if algo == "sha3-384" || algo == "sha3_384" {
+        let d = std.crypto.sha3_384(data)
+        std.enc.hex_str(d)
+    } else if algo == "sha3-512" || algo == "sha3_512" {
+        let d = std.crypto.sha3_512(data)
+        std.enc.hex_str(d)
+    } else if algo == "blake3" {
+        let d = std.hash.blake3(data)
+        std.enc.hex_32(d)
+    } else {
+        fail std.Malformed { at: 0u64 }
+    }
+}
+
+pub fn serde_hmac(algo: str, key: [u8], data: [u8]) -> str fails { std.Malformed } {
+    if algo == "sha1" {
+        let d = std.crypto.hmac_sha1(key, data)
+        std.enc.hex_str(d)
+    } else if algo == "sha256" {
+        let d = std.crypto.hmac_sha256(key, data)
+        std.enc.hex_str(d)
+    } else if algo == "sha384" {
+        let d = std.crypto.hmac_sha384(key, data)
+        std.enc.hex_str(d)
+    } else if algo == "sha512" {
+        let d = std.crypto.hmac_sha512(key, data)
+        std.enc.hex_str(d)
+    } else {
+        fail std.Malformed { at: 0u64 }
+    }
+}

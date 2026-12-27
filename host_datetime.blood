@@ -1,0 +1,148 @@
+namespace lune_blood
+
+// Native Blood @lune/datetime implementation backed by std.time and std.sys.Clock.
+
+priv fn parse_ts_ns(unix_str: str) -> std.time.Timestamp fails { std.Malformed } {
+    // Parse decimal seconds (e.g. "1700000000.123") into nanoseconds
+    let trimmed = unix_str.trim()
+    let dot_opt: Option<u64> = try { .Some(trimmed.find(".")?) } catch { std.NotFound => .None }
+    match dot_opt {
+        .Some(idx) => {
+            let sec_view: view str = trimmed[0..idx]
+            let frac_view: view str = trimmed[(idx + 1u64)..trimmed.len()]
+            let sec = try { std.num.parse_i64(sec_view.clone())? } catch {
+                std.Malformed { at } => { fail std.Malformed { at: at } }
+                std.Overflow => { fail std.Malformed { at: 0u64 } }
+            }
+            // Pad or truncate fractional digits to 9 digits (nanoseconds)
+            let frac_bytes = std.bytes.Bytes.with_capacity(9u64)
+            let fb: [u8] = frac_view
+            let i: u64 = 0u64
+            while i < 9u64 {
+                if i < fb.len() && fb[i] >= '0' && fb[i] <= '9' {
+                    frac_bytes.push_byte(fb[i])
+                } else {
+                    frac_bytes.push_byte('0')
+                }
+                i = i + 1u64
+            }
+            let frac_str = frac_bytes.to_str()?
+            let nanos = try { std.num.parse_i64(frac_str)? } catch {
+                std.Malformed { at } => { fail std.Malformed { at: at } }
+                std.Overflow => { fail std.Malformed { at: 0u64 } }
+            }
+            let total = if sec < 0i64 {
+                sec * 1_000_000_000i64 - nanos
+            } else {
+                sec * 1_000_000_000i64 + nanos
+            }
+            std.time.Timestamp { ns: total }
+        }
+        .None => {
+            let sec = try { std.num.parse_i64(trimmed)? } catch {
+                std.Malformed { at } => { fail std.Malformed { at: at } }
+                std.Overflow => { fail std.Malformed { at: 0u64 } }
+            }
+            std.time.Timestamp { ns: sec * 1_000_000_000i64 }
+        }
+    }
+}
+
+priv fn format_ts_sec_decimal(ts: std.time.Timestamp) -> str {
+    let neg = ts.ns < 0i64
+    let abs_ns = if neg { -ts.ns } else { ts.ns }
+    let sec = abs_ns / 1_000_000_000i64
+    let ms = (abs_ns % 1_000_000_000i64) / 1_000_000i64
+    let sign = if neg { "-" } else { "" }
+    if ms < 10i64 {
+        "${sign}${sec}.00${ms}"
+    } else if ms < 100i64 {
+        "${sign}${sec}.0${ms}"
+    } else {
+        "${sign}${sec}.${ms}"
+    }
+}
+
+pub fn dt_now_sec_str() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    format_ts_sec_decimal(ts)
+}
+
+pub fn dt_from_iso(iso: str) -> str fails { std.Malformed } {
+    let ts = std.time.parse_rfc3339(iso)?
+    format_ts_sec_decimal(ts)
+}
+
+pub fn dt_to_iso(unix_str: str) -> str fails { std.Malformed } {
+    let ts = parse_ts_ns(unix_str)?
+    std.time.format_rfc3339(ts)
+}
+
+pub fn dt_format(unix_str: str, is_local: bool, fmt: str) -> str
+    needs { std.sys.Clock }
+    fails { std.Malformed, std.sys.IoError }
+{
+    let ts = parse_ts_ns(unix_str)?
+    let dt = if is_local {
+        std.time.local(ts)?
+    } else {
+        std.time.utc(ts)
+    }
+    let effective_fmt = if fmt.is_empty() { "%Y-%m-%d %H:%M:%S" } else { fmt }
+    std.time.format_civil(dt, effective_fmt)
+}
+
+pub fn dt_to_parts_json(unix_str: str, is_local: bool) -> str
+    needs { std.sys.Clock }
+    fails { std.Malformed, std.sys.IoError }
+{
+    let ts = parse_ts_ns(unix_str)?
+    let dt = if is_local {
+        std.time.local(ts)?
+    } else {
+        std.time.utc(ts)
+    }
+    let ms: u32 = dt.time.nano / 1_000_000u32
+    let mo: u8 = dt.date.month
+    let dy: u8 = dt.date.day
+    let hr: u8 = dt.time.hour
+    let mn: u8 = dt.time.minute
+    let sc: u8 = dt.time.second
+    "{\"year\":${dt.date.year},\"month\":${mo},\"day\":${dy},\"hour\":${hr},\"minute\":${mn},\"second\":${sc},\"millisecond\":${ms}}"
+}
+
+pub fn dt_from_parts_json(req_json: str) -> str
+    needs { std.sys.Clock }
+    fails { std.json.Bad, std.Malformed, std.sys.IoError }
+{
+    let root = std.json.Value.parse(req_json)?
+    let year = (try { root.get("year")?.as_i64() ?? 1970i64 } catch { std.NotFound => 1970i64 }).to_i32()
+    let month_i = try { root.get("month")?.as_i64() ?? 1i64 } catch { std.NotFound => 1i64 }
+    let day_i = try { root.get("day")?.as_i64() ?? 1i64 } catch { std.NotFound => 1i64 }
+    let hour_i = try { root.get("hour")?.as_i64() ?? 0i64 } catch { std.NotFound => 0i64 }
+    let min_i = try { root.get("minute")?.as_i64() ?? 0i64 } catch { std.NotFound => 0i64 }
+    let sec_i = try { root.get("second")?.as_i64() ?? 0i64 } catch { std.NotFound => 0i64 }
+    let ms_i = try { root.get("millisecond")?.as_i64() ?? 0i64 } catch { std.NotFound => 0i64 }
+    let is_local = try { root.get("is_local")?.as_bool() ?? false } catch { std.NotFound => false }
+
+    let mo = match std.time.Month.check(month_i.to_u8()) {
+        .Some(v) => v,
+        .None => { fail std.Malformed { at: 0u64 } }
+    }
+    let dy = match std.time.Day.check(day_i.to_u8()) {
+        .Some(v) => v,
+        .None => { fail std.Malformed { at: 0u64 } }
+    }
+    let d = std.time.date(year, mo, dy)?
+    let days = std.time.days_from_civil(d)
+    let total_sec = days * 86400i64 + hour_i * 3600i64 + min_i * 60i64 + sec_i
+    let total_ns = total_sec * 1_000_000_000i64 + ms_i * 1_000_000i64
+    let ts = std.time.Timestamp { ns: total_ns }
+    let adjusted = if is_local {
+        let off = std.sys.Clock.zone_offset(ts)?
+        std.time.Timestamp { ns: total_ns - off * 1_000_000_000i64 }
+    } else {
+        ts
+    }
+    format_ts_sec_decimal(adjusted)
+}

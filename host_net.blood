@@ -1,0 +1,180 @@
+namespace lune_blood
+
+// Native Blood @lune/net implementation:
+// - Fast RFC 3986 percent encoding/decoding via std.enc
+// - HTTP/HTTPS client requests
+
+pub fn net_url_encode(binary: bool, data: [u8]) -> str {
+    let _ = binary
+    let out = ""
+    std.enc.push_percent_bytes(mut out, data, std.enc.PercentSet.Component)
+    out
+}
+
+pub fn net_url_decode(binary: bool, data: [u8]) -> Vec<u8> fails { std.Malformed } {
+    let _ = binary
+    std.enc.percent_decode_bytes(data)?
+}
+
+priv fn net_json_escape_into(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(std.enc.hex_digit_lower((c >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_lower((c & 15u8).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1u64
+    }
+    out.push_byte('"')
+}
+
+// Execute an HTTP/HTTPS request from JSON: { url, method?, headers?, body? }
+// Uses system curl for full TLS/HTTP2/redirect compatibility with zero TLS cert bundling issues.
+pub fn net_request_json(req_json: str) -> str
+    needs { std.sys.Process }
+    fails { std.json.Bad, std.sys.IoError, std.NotFound, std.Malformed }
+{
+    let root = std.json.Value.parse(req_json)?
+    let url = root.get("url")?.as_str() ?? ""
+    let method = try { root.get("method")?.as_str() ?? "GET" } catch { std.NotFound => "GET" }
+    let body_opt: Option<str> = try { root.get("body")?.as_str() } catch { std.NotFound => .None }
+
+    let cmd = std.sys.command("curl")
+    cmd.args.push("-sS")
+    cmd.args.push("-L")
+    cmd.args.push("-i")
+    cmd.args.push("-X")
+    cmd.args.push(move method)
+
+    try {
+        let hdrs = root.get("headers")?
+        match hdrs {
+            std.json.Value.Object { keys, values } => {
+                let i: u64 = 0u64
+                while i < keys.len() {
+                    match values[i].as_str() {
+                        .Some(val) => {
+                            cmd.args.push("-H")
+                            cmd.args.push("${keys[i]}: ${val}")
+                        }
+                        .None => {}
+                    }
+                    i = i + 1u64
+                }
+            }
+            _ => {}
+        }
+    } catch {
+        std.NotFound => {}
+    }
+
+    match body_opt {
+        .Some(body_str) => {
+            if !body_str.is_empty() {
+                cmd.args.push("--data-binary")
+                cmd.args.push("@-")
+                cmd.args.push(move url)
+                let child = std.sys.spawn_stdin(cmd)?
+                try {
+                    child.write_all(body_str)?
+                } catch {
+                    std.sys.IoError { .. } => {}
+                }
+                child.close_stdin()
+                let res = child.close()?
+                return parse_curl_http_response(res.stdout)?
+            }
+        }
+        .None => {}
+    }
+
+    cmd.args.push(move url)
+    let res = std.sys.Process.run_status(cmd)?
+    parse_curl_http_response(res.stdout)?
+}
+
+priv fn parse_curl_http_response(raw: str) -> str fails { std.Malformed } {
+    // Find header/body separator (\r\n\r\n)
+    let sep_opt: Option<u64> = try { .Some(raw.find("\r\n\r\n")?) } catch { std.NotFound => .None }
+    let hdr_block: str = ""
+    let body: str = raw.clone()
+    match sep_opt {
+        .Some(idx) => {
+            let hb = std.bytes.Bytes.with_capacity(idx)
+            let rb: [u8] = raw
+            hb.push_bytes(rb[0..idx])
+            hdr_block = hb.to_str()?
+            let bb = std.bytes.Bytes.with_capacity(rb.len() - idx - 4u64)
+            bb.push_bytes(rb[(idx + 4u64)..rb.len()])
+            body = bb.to_str()?
+        }
+        .None => {}
+    }
+
+    let status_code: i64 = 0i64
+    let status_msg = ""
+    let hdr_out = std.bytes.Bytes.with_capacity(256u64)
+    hdr_out.push_byte('{')
+    let first_hdr = true
+    let lines = hdr_block.lines()
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let line = lines[li].trim()
+        if li == 0u64 && line.starts_with("HTTP/") {
+            let parts = line.split(" ")
+            if parts.len() >= 2u64 {
+                status_code = try { std.num.parse_i64(parts[1])? } catch {
+                    std.Malformed { .. } => 0i64
+                    std.Overflow => 0i64
+                }
+            }
+            if parts.len() >= 3u64 {
+                status_msg = parts[2].clone()
+            }
+        } else {
+            let c_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound => .None }
+            match c_opt {
+                .Some(ci) => {
+                    let k_view: view str = line[0..ci]
+                    let v_view: view str = line[(ci + 1u64)..line.len()]
+                    if !first_hdr { hdr_out.push_byte(',') }
+                    first_hdr = false
+                    net_json_escape_into(mut hdr_out, k_view.trim())
+                    hdr_out.push_byte(':')
+                    net_json_escape_into(mut hdr_out, v_view.trim())
+                }
+                .None => {}
+            }
+        }
+        li = li + 1u64
+    }
+    hdr_out.push_byte('}')
+    let hdr_json = hdr_out.to_str()?
+
+    let ok_s = if status_code >= 200i64 && status_code < 300i64 { "true" } else { "false" }
+    let out = std.bytes.Bytes.with_capacity(body.len() + hdr_json.len() + 128u64)
+    out.push_str("{\"ok\":${ok_s},\"statusCode\":${status_code},\"statusMessage\":")
+    net_json_escape_into(mut out, status_msg)
+    out.push_str(",\"headers\":")
+    out.push_str(hdr_json)
+    out.push_str(",\"body\":")
+    net_json_escape_into(mut out, body)
+    out.push_byte('}')
+    out.to_str()?
+}

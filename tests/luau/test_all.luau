@@ -1,0 +1,185 @@
+-- Comprehensive end-to-end integration test suite for lune-blood.
+local fs = require("@lune/fs")
+local process = require("@lune/process")
+local serde = require("@lune/serde")
+local datetime = require("@lune/datetime")
+local task = require("@lune/task")
+local luau = require("@lune/luau")
+local stdio = require("@lune/stdio")
+local regex = require("@lune/regex")
+local net = require("@lune/net")
+local roblox = require("@lune/roblox")
+
+local passed = 0
+local failed = 0
+
+local function check(cond: boolean, name: string)
+	if cond then
+		passed += 1
+	else
+		failed += 1
+		stdio.ewrite("FAIL: " .. name .. "\n")
+	end
+end
+
+-- 1. require() resolution (relative, init.luau, .luaurc @alias)
+local helperRel = require("./modules/helper")
+local helperAlias = require("@mods/helper")
+local nestedInit = require("./modules/nested")
+check(helperRel.add(2, 3) == 5, "require relative")
+check(helperAlias == helperRel, "require module cache identity across alias")
+check(nestedInit.sum == 42 and nestedInit.kind == "nested-init", "require init.luau")
+
+-- 2. @lune/fs
+local tmpDir = "/tmp/lune_blood_integ_test_" .. tostring(math.floor(tick() * 1000))
+fs.writeDir(tmpDir .. "/sub")
+check(fs.isDir(tmpDir) and fs.isDir(tmpDir .. "/sub"), "fs.writeDir + isDir")
+local filePath = tmpDir .. "/hello.txt"
+fs.writeFile(filePath, "hello lune-blood\n")
+check(fs.isFile(filePath), "fs.writeFile + isFile")
+check(fs.readFile(filePath) == "hello lune-blood\n", "fs.readFile")
+local entries = fs.readDir(tmpDir)
+check(#entries == 2, "fs.readDir count")
+fs.copy(filePath, tmpDir .. "/copy.txt")
+check(fs.readFile(tmpDir .. "/copy.txt") == "hello lune-blood\n", "fs.copy")
+fs.move(tmpDir .. "/copy.txt", tmpDir .. "/moved.txt")
+check(fs.isFile(tmpDir .. "/moved.txt") and not fs.isFile(tmpDir .. "/copy.txt"), "fs.move")
+local meta = fs.metadata(filePath)
+check(meta.exists == true and meta.kind == "file" and meta.len == 17, "fs.metadata")
+fs.removeFile(filePath)
+check(not fs.isFile(filePath), "fs.removeFile")
+fs.removeDir(tmpDir)
+check(not fs.isDir(tmpDir), "fs.removeDir")
+
+-- 3. @lune/process
+check(type(process.os) == "string" and #process.os > 0, "process.os")
+check(type(process.arch) == "string" and #process.arch > 0, "process.arch")
+check(process.endianness == "little" or process.endianness == "big", "process.endianness")
+check(type(process.cwd) == "string" and #process.cwd > 0, "process.cwd")
+check(type(process.env) == "table", "process.env")
+local execRes = process.exec("echo", { "hello-exec" })
+check(execRes.ok == true and execRes.code == 0 and string.find(execRes.stdout, "hello-exec", 1, true) ~= nil, "process.exec")
+
+-- 4. @lune/serde
+local obj = { name = "lune-blood", count = 7, tags = { "fast", "jit" }, ok = true }
+local j = serde.encode("json", obj)
+local jDec = serde.decode("json", j)
+check(jDec.name == "lune-blood" and jDec.count == 7 and jDec.tags[2] == "jit" and jDec.ok == true, "serde json roundtrip")
+local jPretty = serde.encode("json", obj, true)
+check(string.find(jPretty, "\n") ~= nil, "serde json pretty")
+
+local tomlStr = serde.encode("toml", { app = "demo", version = 2 })
+local tomlDec = serde.decode("toml", tomlStr)
+check(tomlDec.app == "demo" and tomlDec.version == 2, "serde toml roundtrip")
+
+local yamlDec = serde.decode("yaml", "title: runtime\ncount: 99\nactive: true\n")
+check(yamlDec.title == "runtime" and yamlDec.count == 99 and yamlDec.active == true, "serde yaml decode")
+
+local sample = string.rep("benchmark compression text 0123456789 ", 20)
+for _, fmt in { "gzip", "zlib", "zstd" } do
+	local comp = serde.compress(fmt, sample)
+	local decomp = serde.decompress(fmt, comp)
+	check(decomp == sample and #comp < #sample, "serde compress/decompress " .. fmt)
+end
+
+check(serde.hash("sha256", "hello") == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "serde.hash sha256")
+check(serde.hash("md5", "hello") == "5d41402abc4b2a76b9719d911017c592", "serde.hash md5")
+check(#serde.hash("blake3", "hello") == 64, "serde.hash blake3")
+check(#serde.hmac("sha256", "hello", "key") == 64, "serde.hmac sha256")
+
+-- 5. @lune/datetime
+local now = datetime.now()
+check(now.unixTimestamp > 1700000000, "datetime.now")
+local dt = datetime.fromIsoDate("2026-06-15T08:30:00Z")
+check(string.sub(dt:toIsoDate(), 1, 19) == "2026-06-15T08:30:00", "datetime iso roundtrip")
+local parts = dt:toUniversalTime()
+check(parts.year == 2026 and parts.month == 6 and parts.day == 15 and parts.hour == 8 and parts.minute == 30, "datetime.toUniversalTime")
+local dt2 = datetime.fromUniversalTime({ year = 2026, month = 6, day = 15, hour = 8, minute = 30, second = 0 })
+check(dt == dt2, "datetime.fromUniversalTime + equality")
+check(dt:formatUniversalTime("%Y/%m/%d") == "2026/06/15", "datetime.formatUniversalTime")
+
+-- 6. @lune/luau
+local bc = luau.compile("local x = ...; return x * 3 + 1")
+local fn = luau.load(bc, { debugName = "dyn_test" })
+check(fn(10) == 31, "luau.compile + luau.load")
+local envFn = luau.load("return customVal + 5", { environment = { customVal = 37 }, injectGlobals = true })
+check(envFn() == 42, "luau.load custom environment")
+
+-- 7. @lune/stdio
+check(stdio.format("a", 1, true) == "a 1 true", "stdio.format")
+check(#stdio.color("green") > 0 and #stdio.style("bold") > 0, "stdio color/style")
+
+-- 8. @lune/regex
+local rx = regex.new("([a-z]+)-([0-9]+)")
+check(rx:isMatch("item-42") and not rx:isMatch("ITEM"), "regex:isMatch")
+local m = rx:find("prefix item-42 suffix")
+check(m ~= nil and m.text == "item-42", "regex:find")
+local caps = rx:captures("item-42")
+check(caps ~= nil and caps:get(1).text == "item" and caps:get(2).text == "42", "regex:captures")
+check(rx:replaceAll("a-1 b-2", "X") == "X X", "regex:replaceAll")
+
+-- 9. @lune/net
+local encUrl = net.urlEncode("hello world/test")
+check(net.urlDecode(encUrl) == "hello world/test", "net urlEncode/urlDecode")
+check(net.jsonDecode(net.jsonEncode({ k = 123 })).k == 123, "net jsonEncode/jsonDecode")
+
+-- 10. @lune/roblox
+local v1 = roblox.Vector3.new(3, 4, 0)
+check(v1.Magnitude == 5 and typeof(v1) == "Vector3", "roblox.Vector3")
+local v2 = roblox.Vector2.new(6, 8)
+check(v2.Magnitude == 10 and typeof(v2) == "Vector2", "roblox.Vector2")
+local cf = roblox.CFrame.new(10, 20, 30) * roblox.CFrame.Angles(0, math.pi / 2, 0)
+local inv = cf:Inverse() * cf
+check(inv:FuzzyEq(roblox.CFrame.identity, 1e-4), "roblox.CFrame inverse")
+local col = roblox.Color3.fromRGB(255, 128, 0)
+check(col:ToHex() == "ff8000", "roblox.Color3")
+local u2 = roblox.UDim2.fromScale(0.5, 1) + roblox.UDim2.fromOffset(10, 20)
+check(u2.X.Scale == 0.5 and u2.X.Offset == 10 and u2.Y.Offset == 20, "roblox.UDim2")
+check(roblox.Enum.PartType.Ball.Name == "Ball", "roblox.Enum")
+
+roblox.implementMethod("Part", "Volume", function(self)
+	return self.Size.X * self.Size.Y * self.Size.Z
+end)
+local root = roblox.Instance.new("Folder")
+root.Name = "Root"
+local part = roblox.Instance.new("Part", root)
+part.Name = "Block"
+part.Size = roblox.Vector3.new(2, 3, 4)
+part:SetAttribute("hp", 100)
+part:AddTag("solid")
+check(root:FindFirstChild("Block") == part and part:IsA("BasePart"), "roblox.Instance hierarchy + IsA")
+check(part:Volume() == 24, "roblox.implementMethod")
+check(part:GetAttribute("hp") == 100 and part:HasTag("solid"), "roblox attributes & tags")
+local xml = roblox.serializeModel({ root }, true)
+local restored = roblox.deserializeModel(xml)
+check(#restored == 1 and restored[1].Name == "Root" and restored[1]:FindFirstChild("Block") ~= nil, "roblox XML model roundtrip")
+
+-- 11. @lune/task (spawn, defer, delay, wait, cancel)
+local order = {}
+local cancelledRan = false
+local cThread = task.delay(0.05, function()
+	cancelledRan = true
+end)
+task.cancel(cThread)
+
+task.defer(function()
+	table.insert(order, "defer")
+end)
+task.spawn(function()
+	table.insert(order, "spawn-start")
+	task.wait(0.01)
+	table.insert(order, "spawn-after-wait")
+end)
+table.insert(order, "main")
+task.wait(0.03)
+
+check(order[1] == "spawn-start", "task.spawn runs immediately")
+check(order[2] == "main", "main continues after task.wait yield")
+check(order[3] == "defer", "task.defer runs before timed wait resumes")
+check(order[4] == "spawn-after-wait", "task.wait resumes spawned coroutine")
+check(cancelledRan == false, "task.cancel prevents delayed task")
+
+print(string.format("lune-blood integration tests: %d passed, %d failed", passed, failed))
+if failed > 0 then
+	process.exit(1)
+end

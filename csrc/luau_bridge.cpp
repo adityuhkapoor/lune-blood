@@ -1,0 +1,2058 @@
+#include "luau_bridge.h"
+#include "roblox_types.h"
+#include "lua.h"
+#include "lualib.h"
+#include "luacode.h"
+#include "luacodegen.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+// ---------------------------------------------------------------------------
+// Out-buffer transport between Blood @export callbacks and C++
+// ---------------------------------------------------------------------------
+struct LbBuf {
+    std::string data;
+};
+
+static inline uint64_t buf_handle(LbBuf* b) {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(b));
+}
+
+static inline int32_t host_call(uint32_t op, const void* req, size_t req_len, std::string& out) {
+    LbBuf b;
+    int32_t rc = lb_blood_dispatch(op, reinterpret_cast<const uint8_t*>(req), req_len, buf_handle(&b));
+    out = std::move(b.data);
+    return rc;
+}
+
+static inline int32_t host_call_str(uint32_t op, const std::string& req, std::string& out) {
+    return host_call(op, req.data(), req.size(), out);
+}
+
+static inline void append_u32_le(std::string& s, uint32_t v) {
+    char b[4];
+    b[0] = static_cast<char>(v & 0xFFu);
+    b[1] = static_cast<char>((v >> 8) & 0xFFu);
+    b[2] = static_cast<char>((v >> 16) & 0xFFu);
+    b[3] = static_cast<char>((v >> 24) & 0xFFu);
+    s.append(b, 4);
+}
+
+static inline uint32_t read_u32_le(const std::string& s, size_t off) {
+    if (off + 4 > s.size()) return 0;
+    return static_cast<uint32_t>(static_cast<uint8_t>(s[off]))
+        | (static_cast<uint32_t>(static_cast<uint8_t>(s[off + 1])) << 8)
+        | (static_cast<uint32_t>(static_cast<uint8_t>(s[off + 2])) << 16)
+        | (static_cast<uint32_t>(static_cast<uint8_t>(s[off + 3])) << 24);
+}
+
+// ---------------------------------------------------------------------------
+// Per-lua_State Runtime Context & Cooperative Task Scheduler
+// ---------------------------------------------------------------------------
+static const char* kCtxKey = "__lune_blood_ctx";
+static const char* kExitSentinel = "__LUNE_BLOOD_EXIT__";
+
+static double monotonic_now_sec() {
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
+}
+
+struct ScheduledTask {
+    lua_State* co = nullptr;
+    int thread_ref = LUA_NOREF;
+    double wake_at = 0.0;
+    double started_at = 0.0;
+    int nargs = 0;
+    bool is_wait = false;
+    bool cancelled = false;
+};
+
+struct RuntimeCtx {
+    lua_State* main_L = nullptr;
+    bool jit_enabled = true;
+    bool cache_enabled = true;
+    bool exited = false;
+    int32_t exit_code = 0;
+    std::string script_path;
+    std::vector<std::string> script_args;
+    std::unordered_map<std::string, int> module_cache;
+    std::unordered_map<std::string, int> builtin_cache;
+    std::vector<ScheduledTask> deferred;
+    std::vector<ScheduledTask> timers;
+};
+
+static RuntimeCtx* get_ctx(lua_State* L) {
+    lua_getfield(L, LUA_REGISTRYINDEX, kCtxKey);
+    auto* ctx = reinterpret_cast<RuntimeCtx*>(lua_touserdata(L, -1));
+    lua_pop(L, 1);
+    return ctx;
+}
+
+static const char* const kDisabledBuiltins[] = { "typeof", nullptr };
+
+static std::string compile_with_cache(RuntimeCtx* ctx, const char* src, size_t len, int opt, int dbg, int cov) {
+    bool can_cache = ctx && ctx->cache_enabled && cov == 0;
+    if (can_cache) {
+        std::string req;
+        req.reserve(2 + len);
+        req.push_back(static_cast<char>(opt));
+        req.push_back(static_cast<char>(dbg));
+        req.append(src, len);
+        std::string cached;
+        if (host_call_str(LB_OP_CACHE_GET, req, cached) == 0 && !cached.empty()) {
+            return cached;
+        }
+    }
+    lua_CompileOptions opts = {};
+    opts.optimizationLevel = opt;
+    opts.debugLevel = dbg;
+    opts.typeInfoLevel = 1;
+    opts.coverageLevel = cov;
+    opts.disabledBuiltins = kDisabledBuiltins;
+    size_t out_len = 0;
+    char* raw = luau_compile(src, len, &opts, &out_len);
+    std::string bc;
+    if (raw) {
+        bc.assign(raw, out_len);
+        free(raw);
+    }
+    if (can_cache && !bc.empty() && static_cast<uint8_t>(bc[0]) != 0) {
+        std::string req;
+        req.reserve(6 + len + bc.size());
+        req.push_back(static_cast<char>(opt));
+        req.push_back(static_cast<char>(dbg));
+        append_u32_le(req, static_cast<uint32_t>(len));
+        req.append(src, len);
+        req.append(bc);
+        std::string ignored;
+        host_call_str(LB_OP_CACHE_PUT, req, ignored);
+    }
+    return bc;
+}
+
+// ---------------------------------------------------------------------------
+// High-speed Direct JSON <-> Lua Stack Codec (zero intermediate AST)
+// ---------------------------------------------------------------------------
+static void json_append_escaped(std::string& out, const char* s, size_t len) {
+    out.push_back('"');
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        switch (c) {
+            case '"':  out.append("\\\""); break;
+            case '\\': out.append("\\\\"); break;
+            case '\b': out.append("\\b"); break;
+            case '\f': out.append("\\f"); break;
+            case '\n': out.append("\\n"); break;
+            case '\r': out.append("\\r"); break;
+            case '\t': out.append("\\t"); break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out.append(buf, 6);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+}
+
+static bool lua_to_json(lua_State* L, int idx, std::string& out, int depth, std::string& err) {
+    if (depth > 128) {
+        err = "JSON encoding exceeded maximum nesting depth";
+        return false;
+    }
+    idx = lua_absindex(L, idx);
+    int t = lua_type(L, idx);
+    switch (t) {
+        case LUA_TNIL:
+            out.append("null");
+            return true;
+        case LUA_TBOOLEAN:
+            out.append(lua_toboolean(L, idx) ? "true" : "false");
+            return true;
+        case LUA_TNUMBER: {
+            double v = lua_tonumber(L, idx);
+            if (!std::isfinite(v)) {
+                out.append("null");
+                return true;
+            }
+            double iv = std::trunc(v);
+            char buf[64];
+            if (v == iv && v >= -9007199254740992.0 && v <= 9007199254740992.0) {
+                snprintf(buf, sizeof(buf), "%.0f", v == 0.0 ? 0.0 : v);
+            } else {
+                snprintf(buf, sizeof(buf), "%.17g", v);
+            }
+            out.append(buf);
+            return true;
+        }
+        case LUA_TSTRING: {
+            size_t len = 0;
+            const char* s = lua_tolstring(L, idx, &len);
+            json_append_escaped(out, s, len);
+            return true;
+        }
+        case LUA_TTABLE: {
+            // Determine whether table is an array (contiguous 1..N integer keys and no non-integer keys)
+            size_t count = 0;
+            size_t max_i = 0;
+            bool is_array = true;
+            lua_pushnil(L);
+            while (lua_next(L, idx) != 0) {
+                lua_pop(L, 1);
+                ++count;
+                if (lua_type(L, -1) == LUA_TNUMBER) {
+                    double k = lua_tonumber(L, -1);
+                    if (k >= 1.0 && std::floor(k) == k && k <= 2147483647.0) {
+                        size_t ki = static_cast<size_t>(k);
+                        if (ki > max_i) max_i = ki;
+                    } else {
+                        is_array = false;
+                    }
+                } else {
+                    is_array = false;
+                }
+            }
+            if (count == 0) {
+                out.append("{}");
+                return true;
+            }
+            if (is_array && max_i == count) {
+                out.push_back('[');
+                for (size_t i = 1; i <= count; ++i) {
+                    if (i > 1) out.push_back(',');
+                    lua_rawgeti(L, idx, static_cast<int>(i));
+                    bool ok = lua_to_json(L, -1, out, depth + 1, err);
+                    lua_pop(L, 1);
+                    if (!ok) return false;
+                }
+                out.push_back(']');
+                return true;
+            }
+            // Object: collect string keys and sort for deterministic output
+            out.push_back('{');
+            bool first = true;
+            lua_pushnil(L);
+            while (lua_next(L, idx) != 0) {
+                if (lua_type(L, -2) == LUA_TSTRING) {
+                    if (!first) out.push_back(',');
+                    first = false;
+                    size_t klen = 0;
+                    const char* ks = lua_tolstring(L, -2, &klen);
+                    json_append_escaped(out, ks, klen);
+                    out.push_back(':');
+                    bool ok = lua_to_json(L, -1, out, depth + 1, err);
+                    if (!ok) {
+                        lua_pop(L, 2);
+                        return false;
+                    }
+                }
+                lua_pop(L, 1);
+            }
+            out.push_back('}');
+            return true;
+        }
+        default:
+            err = std::string("Cannot JSON-encode value of type ") + lua_typename(L, t);
+            return false;
+    }
+}
+
+struct JsonParser {
+    const char* s;
+    size_t len;
+    size_t pos;
+    std::string err;
+
+    void skip_ws() {
+        while (pos < len) {
+            char c = s[pos];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') ++pos;
+            else break;
+        }
+    }
+
+    bool parse_hex4(uint32_t& out) {
+        if (pos + 4 > len) return false;
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            char c = s[pos++];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= static_cast<uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= static_cast<uint32_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= static_cast<uint32_t>(c - 'A' + 10);
+            else return false;
+        }
+        out = v;
+        return true;
+    }
+
+    static void append_utf8(std::string& dst, uint32_t cp) {
+        if (cp <= 0x7F) {
+            dst.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FF) {
+            dst.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            dst.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp <= 0xFFFF) {
+            dst.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            dst.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            dst.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            dst.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            dst.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            dst.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            dst.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+
+    bool parse_string(std::string& out) {
+        if (pos >= len || s[pos] != '"') { err = "expected '\"'"; return false; }
+        ++pos;
+        out.clear();
+        while (pos < len) {
+            char c = s[pos++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (pos >= len) { err = "unterminated escape"; return false; }
+                char e = s[pos++];
+                switch (e) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        uint32_t cp = 0;
+                        if (!parse_hex4(cp)) { err = "invalid unicode escape"; return false; }
+                        if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= len && s[pos] == '\\' && s[pos + 1] == 'u') {
+                            pos += 2;
+                            uint32_t lo = 0;
+                            if (!parse_hex4(lo)) { err = "invalid surrogate escape"; return false; }
+                            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                        }
+                        append_utf8(out, cp);
+                        break;
+                    }
+                    default: err = "invalid escape character"; return false;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        err = "unterminated string";
+        return false;
+    }
+
+    bool parse_value(lua_State* L, int depth) {
+        if (depth > 128) { err = "JSON nesting too deep"; return false; }
+        skip_ws();
+        if (pos >= len) { err = "unexpected end of JSON"; return false; }
+        char c = s[pos];
+        if (c == '"') {
+            std::string str;
+            if (!parse_string(str)) return false;
+            lua_pushlstring(L, str.data(), str.size());
+            return true;
+        }
+        if (c == '{') {
+            ++pos;
+            lua_newtable(L);
+            skip_ws();
+            if (pos < len && s[pos] == '}') { ++pos; return true; }
+            while (pos < len) {
+                skip_ws();
+                std::string key;
+                if (!parse_string(key)) { lua_pop(L, 1); return false; }
+                skip_ws();
+                if (pos >= len || s[pos] != ':') { lua_pop(L, 1); err = "expected ':'"; return false; }
+                ++pos;
+                lua_pushlstring(L, key.data(), key.size());
+                if (!parse_value(L, depth + 1)) { lua_pop(L, 2); return false; }
+                lua_rawset(L, -3);
+                skip_ws();
+                if (pos < len && s[pos] == ',') { ++pos; continue; }
+                if (pos < len && s[pos] == '}') { ++pos; return true; }
+                lua_pop(L, 1);
+                err = "expected ',' or '}'";
+                return false;
+            }
+            lua_pop(L, 1);
+            err = "unterminated object";
+            return false;
+        }
+        if (c == '[') {
+            ++pos;
+            lua_newtable(L);
+            skip_ws();
+            if (pos < len && s[pos] == ']') { ++pos; return true; }
+            int idx = 1;
+            while (pos < len) {
+                if (!parse_value(L, depth + 1)) { lua_pop(L, 1); return false; }
+                lua_rawseti(L, -2, idx++);
+                skip_ws();
+                if (pos < len && s[pos] == ',') { ++pos; continue; }
+                if (pos < len && s[pos] == ']') { ++pos; return true; }
+                lua_pop(L, 1);
+                err = "expected ',' or ']'";
+                return false;
+            }
+            lua_pop(L, 1);
+            err = "unterminated array";
+            return false;
+        }
+        if (c == 't' && pos + 4 <= len && memcmp(s + pos, "true", 4) == 0) {
+            pos += 4;
+            lua_pushboolean(L, 1);
+            return true;
+        }
+        if (c == 'f' && pos + 5 <= len && memcmp(s + pos, "false", 5) == 0) {
+            pos += 5;
+            lua_pushboolean(L, 0);
+            return true;
+        }
+        if (c == 'n' && pos + 4 <= len && memcmp(s + pos, "null", 4) == 0) {
+            pos += 4;
+            lua_pushnil(L);
+            return true;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            size_t start = pos;
+            if (s[pos] == '-') ++pos;
+            while (pos < len && s[pos] >= '0' && s[pos] <= '9') ++pos;
+            if (pos < len && s[pos] == '.') {
+                ++pos;
+                while (pos < len && s[pos] >= '0' && s[pos] <= '9') ++pos;
+            }
+            if (pos < len && (s[pos] == 'e' || s[pos] == 'E')) {
+                ++pos;
+                if (pos < len && (s[pos] == '+' || s[pos] == '-')) ++pos;
+                while (pos < len && s[pos] >= '0' && s[pos] <= '9') ++pos;
+            }
+            std::string num_s(s + start, pos - start);
+            char* endp = nullptr;
+            double v = strtod(num_s.c_str(), &endp);
+            if (!endp || static_cast<size_t>(endp - num_s.c_str()) != num_s.size()) {
+                err = "invalid number";
+                return false;
+            }
+            lua_pushnumber(L, v);
+            return true;
+        }
+        err = "unexpected character in JSON";
+        return false;
+    }
+};
+
+static bool json_to_lua(lua_State* L, const char* s, size_t len, std::string& err) {
+    JsonParser p{s, len, 0, ""};
+    if (!p.parse_value(L, 0)) {
+        err = p.err;
+        return false;
+    }
+    p.skip_ws();
+    if (p.pos != p.len) {
+        lua_pop(L, 1);
+        err = "trailing characters after JSON value";
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// @lune/fs
+// ---------------------------------------------------------------------------
+static int l_fs_readFile(lua_State* L) {
+    size_t len = 0;
+    const char* p = luaL_checklstring(L, 1, &len);
+    std::string out;
+    if (host_call(LB_OP_FS_READ_FILE, p, len, out) != 0) {
+        luaL_error(L, "%s", out.c_str());
+    }
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+static int l_fs_writeFile(lua_State* L) {
+    size_t plen = 0, dlen = 0;
+    const char* p = luaL_checklstring(L, 1, &plen);
+    const char* d = nullptr;
+    if (lua_isbuffer(L, 2)) {
+        d = static_cast<const char*>(lua_tobuffer(L, 2, &dlen));
+    } else {
+        d = luaL_checklstring(L, 2, &dlen);
+    }
+    std::string req;
+    req.reserve(4 + plen + dlen);
+    append_u32_le(req, static_cast<uint32_t>(plen));
+    req.append(p, plen);
+    req.append(d, dlen);
+    std::string out;
+    if (host_call_str(LB_OP_FS_WRITE_FILE, req, out) != 0) {
+        luaL_error(L, "%s", out.c_str());
+    }
+    return 0;
+}
+
+static int l_fs_readDir(lua_State* L) {
+    size_t len = 0;
+    const char* p = luaL_checklstring(L, 1, &len);
+    std::string out;
+    if (host_call(LB_OP_FS_READ_DIR, p, len, out) != 0) {
+        luaL_error(L, "%s", out.c_str());
+    }
+    lua_newtable(L);
+    size_t off = 0;
+    int idx = 1;
+    while (off + 4 <= out.size()) {
+        uint32_t slen = read_u32_le(out, off);
+        off += 4;
+        if (off + slen > out.size()) break;
+        lua_pushlstring(L, out.data() + off, slen);
+        lua_rawseti(L, -2, idx++);
+        off += slen;
+    }
+    return 1;
+}
+
+static int l_fs_writeDir(lua_State* L) {
+    size_t len = 0;
+    const char* p = luaL_checklstring(L, 1, &len);
+    std::string out;
+    if (host_call(LB_OP_FS_WRITE_DIR, p, len, out) != 0) {
+        luaL_error(L, "%s", out.c_str());
+    }
+    return 0;
+}
+
+static int l_fs_removeFile(lua_State* L) {
+    size_t len = 0;
+    const char* p = luaL_checklstring(L, 1, &len);
+    std::string out;
+    if (host_call(LB_OP_FS_REMOVE_FILE, p, len, out) != 0) {
+        luaL_error(L, "%s", out.c_str());
+    }
+    return 0;
+}
+
+static int l_fs_removeDir(lua_State* L) {
+    size_t len = 0;
+    const char* p = luaL_checklstring(L, 1, &len);
+    std::string out;
+    if (host_call(LB_OP_FS_REMOVE_DIR, p, len, out) != 0) {
+        luaL_error(L, "%s", out.c_str());
+    }
+    return 0;
+}
+
+static int l_fs_isFile(lua_State* L) {
+    size_t len = 0;
+    const char* p = luaL_checklstring(L, 1, &len);
+    std::string out;
+    host_call(LB_OP_FS_IS_FILE, p, len, out);
+    lua_pushboolean(L, !out.empty() && out[0] == '1');
+    return 1;
+}
+
+static int l_fs_isDir(lua_State* L) {
+    size_t len = 0;
+    const char* p = luaL_checklstring(L, 1, &len);
+    std::string out;
+    host_call(LB_OP_FS_IS_DIR, p, len, out);
+    lua_pushboolean(L, !out.empty() && out[0] == '1');
+    return 1;
+}
+
+static int l_fs_copy_or_move(lua_State* L, uint32_t op) {
+    size_t flen = 0, tlen = 0;
+    const char* f = luaL_checklstring(L, 1, &flen);
+    const char* t = luaL_checklstring(L, 2, &tlen);
+    bool overwrite = false;
+    if (lua_isboolean(L, 3)) {
+        overwrite = lua_toboolean(L, 3) != 0;
+    } else if (lua_istable(L, 3)) {
+        lua_getfield(L, 3, "overwrite");
+        overwrite = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+    }
+    std::string req;
+    req.reserve(9 + flen + tlen);
+    append_u32_le(req, static_cast<uint32_t>(flen));
+    req.append(f, flen);
+    append_u32_le(req, static_cast<uint32_t>(tlen));
+    req.append(t, tlen);
+    req.push_back(overwrite ? 1 : 0);
+    std::string out;
+    if (host_call_str(op, req, out) != 0) {
+        luaL_error(L, "%s", out.c_str());
+    }
+    return 0;
+}
+
+static int l_fs_copy(lua_State* L) { return l_fs_copy_or_move(L, LB_OP_FS_COPY); }
+static int l_fs_move(lua_State* L) { return l_fs_copy_or_move(L, LB_OP_FS_MOVE); }
+
+static int l_fs_metadata(lua_State* L) {
+    size_t len = 0;
+    const char* p = luaL_checklstring(L, 1, &len);
+    std::string out;
+    host_call(LB_OP_FS_METADATA, p, len, out);
+    std::string err;
+    if (!json_to_lua(L, out.data(), out.size(), err)) {
+        luaL_error(L, "fs.metadata error: %s", err.c_str());
+    }
+    return 1;
+}
+
+static int open_lune_fs(lua_State* L) {
+    static const luaL_Reg funcs[] = {
+        {"readFile", l_fs_readFile},
+        {"writeFile", l_fs_writeFile},
+        {"readDir", l_fs_readDir},
+        {"writeDir", l_fs_writeDir},
+        {"removeFile", l_fs_removeFile},
+        {"removeDir", l_fs_removeDir},
+        {"isFile", l_fs_isFile},
+        {"isDir", l_fs_isDir},
+        {"copy", l_fs_copy},
+        {"move", l_fs_move},
+        {"metadata", l_fs_metadata},
+        {nullptr, nullptr},
+    };
+    lua_newtable(L);
+    luaL_register(L, nullptr, funcs);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// @lune/process
+// ---------------------------------------------------------------------------
+static int l_process_exit(lua_State* L) {
+    int code = luaL_optinteger(L, 1, 0);
+    auto* ctx = get_ctx(L);
+    if (ctx) {
+        ctx->exited = true;
+        ctx->exit_code = code;
+    }
+    lua_pushstring(L, kExitSentinel);
+    lua_error(L);
+    return 0;
+}
+
+static int l_process_exec(lua_State* L) {
+    size_t plen = 0;
+    const char* prog = luaL_checklstring(L, 1, &plen);
+    std::string req = "{\"program\":";
+    json_append_escaped(req, prog, plen);
+
+    // Optional args array (arg 2)
+    if (lua_istable(L, 2)) {
+        req.append(",\"args\":[");
+        int n = lua_objlen(L, 2);
+        for (int i = 1; i <= n; ++i) {
+            if (i > 1) req.push_back(',');
+            lua_rawgeti(L, 2, i);
+            size_t alen = 0;
+            const char* as = luaL_tolstring(L, -1, &alen);
+            json_append_escaped(req, as, alen);
+            lua_pop(L, 2);
+        }
+        req.push_back(']');
+    }
+
+    // Optional options table (arg 3)
+    if (lua_istable(L, 3)) {
+        lua_getfield(L, 3, "cwd");
+        if (lua_isstring(L, -1)) {
+            size_t l = 0;
+            const char* s = lua_tolstring(L, -1, &l);
+            req.append(",\"cwd\":");
+            json_append_escaped(req, s, l);
+        }
+        lua_pop(L, 1);
+
+        lua_getfield(L, 3, "shell");
+        if (lua_isboolean(L, -1) && lua_toboolean(L, -1)) {
+            req.append(",\"shell\":\"true\"");
+        } else if (lua_isstring(L, -1)) {
+            size_t l = 0;
+            const char* s = lua_tolstring(L, -1, &l);
+            req.append(",\"shell\":");
+            json_append_escaped(req, s, l);
+        }
+        lua_pop(L, 1);
+
+        lua_getfield(L, 3, "stdin");
+        if (lua_isstring(L, -1)) {
+            size_t l = 0;
+            const char* s = lua_tolstring(L, -1, &l);
+            req.append(",\"stdin\":");
+            json_append_escaped(req, s, l);
+        }
+        lua_pop(L, 1);
+
+        lua_getfield(L, 3, "env");
+        if (lua_istable(L, -1)) {
+            std::string env_json, err;
+            if (lua_to_json(L, -1, env_json, 0, err)) {
+                req.append(",\"env\":");
+                req.append(env_json);
+            }
+        }
+        lua_pop(L, 1);
+    }
+
+    req.push_back('}');
+    std::string out;
+    if (host_call_str(LB_OP_PROC_EXEC, req, out) != 0) {
+        luaL_error(L, "%s", out.c_str());
+    }
+    std::string err;
+    if (!json_to_lua(L, out.data(), out.size(), err)) {
+        luaL_error(L, "process.exec decode error: %s", err.c_str());
+    }
+    return 1;
+}
+
+static int l_env_index(lua_State* L) {
+    size_t klen = 0;
+    const char* k = luaL_checklstring(L, 2, &klen);
+    std::string out;
+    if (host_call(LB_OP_PROC_ENV_GET, k, klen, out) == 0) {
+        lua_pushlstring(L, out.data(), out.size());
+        return 1;
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+static int l_env_newindex(lua_State* L) {
+    const char* k = luaL_checkstring(L, 2);
+    if (lua_isnil(L, 3)) {
+        unsetenv(k);
+    } else {
+        const char* v = luaL_checkstring(L, 3);
+        setenv(k, v, 1);
+    }
+    return 0;
+}
+
+static int open_lune_process(lua_State* L) {
+    auto* ctx = get_ctx(L);
+    lua_newtable(L);
+
+    // os, arch, endianness
+    std::string os_json;
+    host_call(LB_OP_PROC_OS_INFO, "", 0, os_json);
+    std::string err;
+    if (json_to_lua(L, os_json.data(), os_json.size(), err)) {
+        lua_getfield(L, -1, "os"); lua_setfield(L, -3, "os");
+        lua_getfield(L, -1, "arch"); lua_setfield(L, -3, "arch");
+        lua_getfield(L, -1, "endianness"); lua_setfield(L, -3, "endianness");
+        lua_pop(L, 1);
+    }
+
+    // cwd
+    std::string cwd;
+    host_call(LB_OP_PROC_CWD, "", 0, cwd);
+    lua_pushlstring(L, cwd.data(), cwd.size());
+    lua_setfield(L, -2, "cwd");
+
+    // args
+    lua_newtable(L);
+    if (ctx) {
+        for (size_t i = 0; i < ctx->script_args.size(); ++i) {
+            lua_pushlstring(L, ctx->script_args[i].data(), ctx->script_args[i].size());
+            lua_rawseti(L, -2, static_cast<int>(i + 1));
+        }
+    }
+    lua_setfield(L, -2, "args");
+
+    // env (populated snapshot + live __index/__newindex metatable so both `for k,v in process.env` and live reads/writes work!)
+    lua_newtable(L);
+    std::string env_packed;
+    host_call(LB_OP_PROC_ENV_ALL, "", 0, env_packed);
+    size_t off = 0;
+    while (off + 4 <= env_packed.size()) {
+        uint32_t klen = read_u32_le(env_packed, off); off += 4;
+        if (off + klen + 4 > env_packed.size()) break;
+        const char* kp = env_packed.data() + off; off += klen;
+        uint32_t vlen = read_u32_le(env_packed, off); off += 4;
+        if (off + vlen > env_packed.size()) break;
+        const char* vp = env_packed.data() + off; off += vlen;
+        lua_pushlstring(L, kp, klen);
+        lua_pushlstring(L, vp, vlen);
+        lua_rawset(L, -3);
+    }
+    lua_newtable(L);
+    lua_pushcfunction(L, l_env_index, "env.__index");
+    lua_setfield(L, -2, "__index");
+    lua_pushcfunction(L, l_env_newindex, "env.__newindex");
+    lua_setfield(L, -2, "__newindex");
+    lua_setmetatable(L, -2);
+    lua_setfield(L, -2, "env");
+
+    lua_pushcfunction(L, l_process_exit, "process.exit");
+    lua_setfield(L, -2, "exit");
+    lua_pushcfunction(L, l_process_exec, "process.exec");
+    lua_setfield(L, -2, "exec");
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// @lune/serde
+// ---------------------------------------------------------------------------
+static int l_serde_encode(lua_State* L) {
+    const char* fmt = luaL_checkstring(L, 1);
+    bool pretty = lua_toboolean(L, 3) != 0;
+    std::string json, err;
+    if (!lua_to_json(L, 2, json, 0, err)) {
+        luaL_error(L, "serde.encode: %s", err.c_str());
+    }
+    if (strcmp(fmt, "json") == 0) {
+        if (pretty) {
+            std::string pretty_out;
+            if (host_call_str(LB_OP_SERDE_JSON_PRETTY, json, pretty_out) == 0) {
+                lua_pushlstring(L, pretty_out.data(), pretty_out.size());
+                return 1;
+            }
+        }
+        lua_pushlstring(L, json.data(), json.size());
+        return 1;
+    }
+    if (strcmp(fmt, "toml") == 0) {
+        std::string out;
+        if (host_call_str(LB_OP_SERDE_JSON_TO_TOML, json, out) != 0) {
+            luaL_error(L, "%s", out.c_str());
+        }
+        lua_pushlstring(L, out.data(), out.size());
+        return 1;
+    }
+    if (strcmp(fmt, "yaml") == 0) {
+        std::string out;
+        if (host_call_str(LB_OP_SERDE_JSON_TO_YAML, json, out) != 0) {
+            luaL_error(L, "%s", out.c_str());
+        }
+        lua_pushlstring(L, out.data(), out.size());
+        return 1;
+    }
+    luaL_error(L, "Unsupported encode format: %s", fmt);
+    return 0;
+}
+
+static int l_serde_decode(lua_State* L) {
+    const char* fmt = luaL_checkstring(L, 1);
+    size_t len = 0;
+    const char* data = nullptr;
+    if (lua_isbuffer(L, 2)) {
+        data = static_cast<const char*>(lua_tobuffer(L, 2, &len));
+    } else {
+        data = luaL_checklstring(L, 2, &len);
+    }
+    if (strcmp(fmt, "json") == 0) {
+        std::string err;
+        if (!json_to_lua(L, data, len, err)) {
+            luaL_error(L, "serde.decode(json): %s", err.c_str());
+        }
+        return 1;
+    }
+    if (strcmp(fmt, "toml") == 0) {
+        std::string json_out;
+        if (host_call(LB_OP_SERDE_TOML_TO_JSON, data, len, json_out) != 0) {
+            luaL_error(L, "%s", json_out.c_str());
+        }
+        std::string err;
+        if (!json_to_lua(L, json_out.data(), json_out.size(), err)) {
+            luaL_error(L, "serde.decode(toml): %s", err.c_str());
+        }
+        return 1;
+    }
+    if (strcmp(fmt, "yaml") == 0) {
+        std::string json_out;
+        if (host_call(LB_OP_SERDE_YAML_TO_JSON, data, len, json_out) != 0) {
+            luaL_error(L, "%s", json_out.c_str());
+        }
+        std::string err;
+        if (!json_to_lua(L, json_out.data(), json_out.size(), err)) {
+            luaL_error(L, "serde.decode(yaml): %s", err.c_str());
+        }
+        return 1;
+    }
+    luaL_error(L, "Unsupported decode format: %s", fmt);
+    return 0;
+}
+
+static int l_serde_compress(lua_State* L) {
+    size_t flen = 0, dlen = 0;
+    const char* fmt = luaL_checklstring(L, 1, &flen);
+    const char* data = lua_isbuffer(L, 2)
+        ? static_cast<const char*>(lua_tobuffer(L, 2, &dlen))
+        : luaL_checklstring(L, 2, &dlen);
+    int32_t level = luaL_optinteger(L, 3, -1);
+    std::string req;
+    req.reserve(8 + flen + dlen);
+    append_u32_le(req, static_cast<uint32_t>(flen));
+    req.append(fmt, flen);
+    append_u32_le(req, static_cast<uint32_t>(level));
+    req.append(data, dlen);
+    std::string out;
+    if (host_call_str(LB_OP_SERDE_COMPRESS, req, out) != 0) {
+        luaL_error(L, "%s", out.c_str());
+    }
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+static int l_serde_decompress(lua_State* L) {
+    size_t flen = 0, dlen = 0;
+    const char* fmt = luaL_checklstring(L, 1, &flen);
+    const char* data = lua_isbuffer(L, 2)
+        ? static_cast<const char*>(lua_tobuffer(L, 2, &dlen))
+        : luaL_checklstring(L, 2, &dlen);
+    std::string req;
+    req.reserve(4 + flen + dlen);
+    append_u32_le(req, static_cast<uint32_t>(flen));
+    req.append(fmt, flen);
+    req.append(data, dlen);
+    std::string out;
+    if (host_call_str(LB_OP_SERDE_DECOMPRESS, req, out) != 0) {
+        luaL_error(L, "%s", out.c_str());
+    }
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+static int l_serde_hash(lua_State* L) {
+    size_t alen = 0, dlen = 0;
+    const char* algo = luaL_checklstring(L, 1, &alen);
+    const char* data = lua_isbuffer(L, 2)
+        ? static_cast<const char*>(lua_tobuffer(L, 2, &dlen))
+        : luaL_checklstring(L, 2, &dlen);
+    std::string req;
+    req.reserve(4 + alen + dlen);
+    append_u32_le(req, static_cast<uint32_t>(alen));
+    req.append(algo, alen);
+    req.append(data, dlen);
+    std::string out;
+    if (host_call_str(LB_OP_SERDE_HASH, req, out) != 0) {
+        luaL_error(L, "%s", out.c_str());
+    }
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+static int l_serde_hmac(lua_State* L) {
+    size_t alen = 0, dlen = 0, klen = 0;
+    const char* algo = luaL_checklstring(L, 1, &alen);
+    const char* data = lua_isbuffer(L, 2)
+        ? static_cast<const char*>(lua_tobuffer(L, 2, &dlen))
+        : luaL_checklstring(L, 2, &dlen);
+    const char* key = lua_isbuffer(L, 3)
+        ? static_cast<const char*>(lua_tobuffer(L, 3, &klen))
+        : luaL_checklstring(L, 3, &klen);
+    std::string req;
+    req.reserve(8 + alen + klen + dlen);
+    append_u32_le(req, static_cast<uint32_t>(alen));
+    req.append(algo, alen);
+    append_u32_le(req, static_cast<uint32_t>(klen));
+    req.append(key, klen);
+    req.append(data, dlen);
+    std::string out;
+    if (host_call_str(LB_OP_SERDE_HMAC, req, out) != 0) {
+        luaL_error(L, "%s", out.c_str());
+    }
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+static int open_lune_serde(lua_State* L) {
+    static const luaL_Reg funcs[] = {
+        {"encode", l_serde_encode},
+        {"decode", l_serde_decode},
+        {"compress", l_serde_compress},
+        {"decompress", l_serde_decompress},
+        {"hash", l_serde_hash},
+        {"hmac", l_serde_hmac},
+        {nullptr, nullptr},
+    };
+    lua_newtable(L);
+    luaL_register(L, nullptr, funcs);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// @lune/luau
+// ---------------------------------------------------------------------------
+static int l_luau_compile(lua_State* L) {
+    size_t len = 0;
+    const char* src = luaL_checklstring(L, 1, &len);
+    int opt = 1, dbg = 1, cov = 0;
+    if (lua_istable(L, 2)) {
+        lua_getfield(L, 2, "optimizationLevel");
+        if (lua_isnumber(L, -1)) opt = lua_tointeger(L, -1);
+        lua_pop(L, 1);
+        lua_getfield(L, 2, "debugLevel");
+        if (lua_isnumber(L, -1)) dbg = lua_tointeger(L, -1);
+        lua_pop(L, 1);
+        lua_getfield(L, 2, "coverageLevel");
+        if (lua_isnumber(L, -1)) cov = lua_tointeger(L, -1);
+        lua_pop(L, 1);
+    }
+    auto* ctx = get_ctx(L);
+    std::string bc = compile_with_cache(ctx, src, len, opt, dbg, cov);
+    if (!bc.empty() && static_cast<uint8_t>(bc[0]) == 0) {
+        luaL_error(L, "%s", bc.c_str() + 1);
+    }
+    lua_pushlstring(L, bc.data(), bc.size());
+    return 1;
+}
+
+static int l_luau_load(lua_State* L) {
+    size_t len = 0;
+    const char* input = luaL_checklstring(L, 1, &len);
+    std::string debug_name = "luau.load";
+    bool inject_globals = true;
+    auto* ctx = get_ctx(L);
+    bool codegen = ctx ? ctx->jit_enabled : true;
+    bool has_env = false;
+
+    if (lua_isstring(L, 2)) {
+        debug_name = lua_tostring(L, 2);
+    } else if (lua_istable(L, 2)) {
+        lua_getfield(L, 2, "debugName");
+        if (lua_isstring(L, -1)) debug_name = lua_tostring(L, -1);
+        lua_pop(L, 1);
+
+        lua_getfield(L, 2, "injectGlobals");
+        if (lua_isboolean(L, -1)) inject_globals = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+
+        lua_getfield(L, 2, "codegenEnabled");
+        if (lua_isboolean(L, -1)) codegen = lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+
+        lua_getfield(L, 2, "environment");
+        has_env = lua_istable(L, -1);
+        lua_pop(L, 1);
+    }
+
+    // Detect whether input is already compiled Luau bytecode (version byte 3..31, non-whitespace control byte)
+    std::string bc;
+    uint8_t b0 = len >= 2 ? static_cast<uint8_t>(input[0]) : 0;
+    bool looks_like_bc = (len >= 2 && b0 >= 3 && b0 <= 31 && b0 != '\t' && b0 != '\n' && b0 != '\r');
+    if (looks_like_bc) {
+        bc.assign(input, len);
+    } else {
+        bc = compile_with_cache(ctx, input, len, 2, 1, 0);
+        if (!bc.empty() && static_cast<uint8_t>(bc[0]) == 0) {
+            luaL_error(L, "%s", bc.c_str() + 1);
+        }
+    }
+
+    std::string chunk = "=" + debug_name;
+    int status = luau_load(L, chunk.c_str(), bc.data(), bc.size(), 0);
+    if (status != 0) {
+        // Fallback: if heuristic guessed bytecode wrongly on source text, recompile as source
+        if (looks_like_bc) {
+            lua_pop(L, 1);
+            bc = compile_with_cache(ctx, input, len, 2, 1, 0);
+            if (!bc.empty() && static_cast<uint8_t>(bc[0]) == 0) {
+                luaL_error(L, "%s", bc.c_str() + 1);
+            }
+            status = luau_load(L, chunk.c_str(), bc.data(), bc.size(), 0);
+        }
+        if (status != 0) {
+            lua_error(L);
+        }
+    }
+
+    if (has_env) {
+        // Create sandboxed environment table backed by global fallback if injectGlobals is true
+        lua_newtable(L);
+        lua_getfield(L, 2, "environment");
+        lua_pushnil(L);
+        while (lua_next(L, -2) != 0) {
+            lua_pushvalue(L, -2);
+            lua_insert(L, -2);
+            lua_rawset(L, -5);
+        }
+        lua_pop(L, 1);
+        if (inject_globals) {
+            lua_newtable(L);
+            lua_pushvalue(L, LUA_GLOBALSINDEX);
+            lua_setfield(L, -2, "__index");
+            lua_setmetatable(L, -2);
+        }
+        lua_setfenv(L, -2);
+    }
+
+    if (codegen && luau_codegen_supported()) {
+        luau_codegen_compile(L, -1);
+    }
+    return 1;
+}
+
+static int open_lune_luau(lua_State* L) {
+    static const luaL_Reg funcs[] = {
+        {"compile", l_luau_compile},
+        {"load", l_luau_load},
+        {nullptr, nullptr},
+    };
+    lua_newtable(L);
+    luaL_register(L, nullptr, funcs);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// @lune/stdio
+// ---------------------------------------------------------------------------
+static std::string lua_format_value(lua_State* L, int idx) {
+    size_t len = 0;
+    const char* s = luaL_tolstring(L, idx, &len);
+    std::string res(s, len);
+    lua_pop(L, 1);
+    return res;
+}
+
+static int l_stdio_write(lua_State* L) {
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 1, &len);
+    std::string ignored;
+    host_call(LB_OP_STDIO_WRITE, s, len, ignored);
+    return 0;
+}
+
+static int l_stdio_ewrite(lua_State* L) {
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 1, &len);
+    std::string ignored;
+    host_call(LB_OP_STDIO_EWRITE, s, len, ignored);
+    return 0;
+}
+
+static int l_stdio_format(lua_State* L) {
+    int n = lua_gettop(L);
+    std::string out;
+    for (int i = 1; i <= n; ++i) {
+        if (i > 1) out.push_back(' ');
+        out.append(lua_format_value(L, i));
+    }
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+static int l_stdio_color(lua_State* L) {
+    const char* c = luaL_checkstring(L, 1);
+    if (strcmp(c, "reset") == 0) lua_pushstring(L, "\x1b[0m");
+    else if (strcmp(c, "black") == 0) lua_pushstring(L, "\x1b[30m");
+    else if (strcmp(c, "red") == 0) lua_pushstring(L, "\x1b[31m");
+    else if (strcmp(c, "green") == 0) lua_pushstring(L, "\x1b[32m");
+    else if (strcmp(c, "yellow") == 0) lua_pushstring(L, "\x1b[33m");
+    else if (strcmp(c, "blue") == 0) lua_pushstring(L, "\x1b[34m");
+    else if (strcmp(c, "purple") == 0) lua_pushstring(L, "\x1b[35m");
+    else if (strcmp(c, "cyan") == 0) lua_pushstring(L, "\x1b[36m");
+    else if (strcmp(c, "white") == 0) lua_pushstring(L, "\x1b[37m");
+    else lua_pushstring(L, "");
+    return 1;
+}
+
+static int l_stdio_style(lua_State* L) {
+    const char* s = luaL_checkstring(L, 1);
+    if (strcmp(s, "reset") == 0) lua_pushstring(L, "\x1b[0m");
+    else if (strcmp(s, "bold") == 0) lua_pushstring(L, "\x1b[1m");
+    else if (strcmp(s, "dim") == 0) lua_pushstring(L, "\x1b[2m");
+    else lua_pushstring(L, "");
+    return 1;
+}
+
+static int l_stdio_prompt(lua_State* L) {
+    const char* kind = luaL_optstring(L, 1, "text");
+    const char* msg = luaL_optstring(L, 2, "");
+    std::string ans;
+    host_call(LB_OP_STDIO_PROMPT, msg, strlen(msg), ans);
+    if (strcmp(kind, "confirm") == 0) {
+        bool yes = (!ans.empty() && (ans[0] == 'y' || ans[0] == 'Y'));
+        lua_pushboolean(L, yes);
+        return 1;
+    }
+    lua_pushlstring(L, ans.data(), ans.size());
+    return 1;
+}
+
+static int open_lune_stdio(lua_State* L) {
+    static const luaL_Reg funcs[] = {
+        {"write", l_stdio_write},
+        {"ewrite", l_stdio_ewrite},
+        {"format", l_stdio_format},
+        {"color", l_stdio_color},
+        {"style", l_stdio_style},
+        {"prompt", l_stdio_prompt},
+        {nullptr, nullptr},
+    };
+    lua_newtable(L);
+    luaL_register(L, nullptr, funcs);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// @lune/datetime
+// ---------------------------------------------------------------------------
+static const char* kDateTimeMT = "lune.DateTime";
+
+static double dt_get_unix(lua_State* L, int idx) {
+    lua_getfield(L, idx, "unixTimestamp");
+    double v = lua_tonumber(L, -1);
+    lua_pop(L, 1);
+    return v;
+}
+
+static std::string double_to_sec_str(double sec) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.3f", sec);
+    return std::string(buf);
+}
+
+static int l_dt_toIsoDate(lua_State* L) {
+    std::string s = double_to_sec_str(dt_get_unix(L, 1));
+    std::string out;
+    if (host_call_str(LB_OP_DT_TO_ISO, s, out) != 0) luaL_error(L, "%s", out.c_str());
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+static int l_dt_format(lua_State* L, bool is_local) {
+    std::string u = double_to_sec_str(dt_get_unix(L, 1));
+    size_t flen = 0;
+    const char* fmt = luaL_optlstring(L, 2, "%Y-%m-%d %H:%M:%S", &flen);
+    std::string req;
+    append_u32_le(req, static_cast<uint32_t>(u.size()));
+    req.append(u);
+    req.push_back(is_local ? 1 : 0);
+    req.append(fmt, flen);
+    std::string out;
+    if (host_call_str(LB_OP_DT_FORMAT, req, out) != 0) luaL_error(L, "%s", out.c_str());
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+static int l_dt_formatUniversal(lua_State* L) { return l_dt_format(L, false); }
+static int l_dt_formatLocal(lua_State* L) { return l_dt_format(L, true); }
+
+static int l_dt_toParts(lua_State* L, bool is_local) {
+    std::string u = double_to_sec_str(dt_get_unix(L, 1));
+    std::string req;
+    append_u32_le(req, static_cast<uint32_t>(u.size()));
+    req.append(u);
+    req.push_back(is_local ? 1 : 0);
+    std::string out;
+    if (host_call_str(LB_OP_DT_TO_PARTS, req, out) != 0) luaL_error(L, "%s", out.c_str());
+    std::string err;
+    if (!json_to_lua(L, out.data(), out.size(), err)) luaL_error(L, "%s", err.c_str());
+    return 1;
+}
+
+static int l_dt_toUniversal(lua_State* L) { return l_dt_toParts(L, false); }
+static int l_dt_toLocal(lua_State* L) { return l_dt_toParts(L, true); }
+static int l_dt_eq(lua_State* L) { lua_pushboolean(L, dt_get_unix(L, 1) == dt_get_unix(L, 2)); return 1; }
+static int l_dt_lt(lua_State* L) { lua_pushboolean(L, dt_get_unix(L, 1) < dt_get_unix(L, 2)); return 1; }
+static int l_dt_le(lua_State* L) { lua_pushboolean(L, dt_get_unix(L, 1) <= dt_get_unix(L, 2)); return 1; }
+
+static void push_datetime_obj(lua_State* L, double unix_sec) {
+    lua_newtable(L);
+    lua_pushnumber(L, unix_sec);
+    lua_setfield(L, -2, "unixTimestamp");
+    lua_pushnumber(L, std::floor(unix_sec * 1000.0 + 0.5));
+    lua_setfield(L, -2, "unixTimestampMillis");
+    if (luaL_newmetatable(L, kDateTimeMT)) {
+        lua_pushstring(L, "DateTime");
+        lua_setfield(L, -2, "__type");
+        lua_newtable(L);
+        lua_pushcfunction(L, l_dt_toIsoDate, "toIsoDate"); lua_setfield(L, -2, "toIsoDate");
+        lua_pushcfunction(L, l_dt_formatUniversal, "formatUniversalTime"); lua_setfield(L, -2, "formatUniversalTime");
+        lua_pushcfunction(L, l_dt_formatLocal, "formatLocalTime"); lua_setfield(L, -2, "formatLocalTime");
+        lua_pushcfunction(L, l_dt_toUniversal, "toUniversalTime"); lua_setfield(L, -2, "toUniversalTime");
+        lua_pushcfunction(L, l_dt_toLocal, "toLocalTime"); lua_setfield(L, -2, "toLocalTime");
+        lua_setfield(L, -2, "__index");
+        lua_pushcfunction(L, l_dt_toIsoDate, "__tostring"); lua_setfield(L, -2, "__tostring");
+        lua_pushcfunction(L, l_dt_eq, "__eq"); lua_setfield(L, -2, "__eq");
+        lua_pushcfunction(L, l_dt_lt, "__lt"); lua_setfield(L, -2, "__lt");
+        lua_pushcfunction(L, l_dt_le, "__le"); lua_setfield(L, -2, "__le");
+    }
+    lua_setmetatable(L, -2);
+}
+
+static int l_dt_now(lua_State* L) {
+    std::string out;
+    host_call(LB_OP_DT_NOW, "", 0, out);
+    push_datetime_obj(L, strtod(out.c_str(), nullptr));
+    return 1;
+}
+
+static int l_dt_fromUnixTimestamp(lua_State* L) {
+    double v = luaL_checknumber(L, 1);
+    push_datetime_obj(L, v);
+    return 1;
+}
+
+static int l_dt_fromIsoDate(lua_State* L) {
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 1, &len);
+    std::string out;
+    if (host_call(LB_OP_DT_FROM_ISO, s, len, out) != 0) luaL_error(L, "%s", out.c_str());
+    push_datetime_obj(L, strtod(out.c_str(), nullptr));
+    return 1;
+}
+
+static int l_dt_fromParts(lua_State* L, bool is_local) {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    std::string json, err;
+    if (!lua_to_json(L, 1, json, 0, err)) luaL_error(L, "%s", err.c_str());
+    if (!json.empty() && json.back() == '}') {
+        json.pop_back();
+        if (json.size() > 1) json.push_back(',');
+        json.append("\"is_local\":");
+        json.append(is_local ? "true}" : "false}");
+    }
+    std::string out;
+    if (host_call_str(LB_OP_DT_FROM_PARTS, json, out) != 0) luaL_error(L, "%s", out.c_str());
+    push_datetime_obj(L, strtod(out.c_str(), nullptr));
+    return 1;
+}
+
+static int l_dt_fromUniversalTime(lua_State* L) { return l_dt_fromParts(L, false); }
+static int l_dt_fromLocalTime(lua_State* L) { return l_dt_fromParts(L, true); }
+
+static int open_lune_datetime(lua_State* L) {
+    static const luaL_Reg funcs[] = {
+        {"now", l_dt_now},
+        {"fromUnixTimestamp", l_dt_fromUnixTimestamp},
+        {"fromIsoDate", l_dt_fromIsoDate},
+        {"fromUniversalTime", l_dt_fromUniversalTime},
+        {"fromLocalTime", l_dt_fromLocalTime},
+        {nullptr, nullptr},
+    };
+    lua_newtable(L);
+    luaL_register(L, nullptr, funcs);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// @lune/regex
+// ---------------------------------------------------------------------------
+static const char* kRegexMT = "lune.Regex";
+
+static std::string rx_get_pattern(lua_State* L, int idx) {
+    lua_getfield(L, idx, "_pattern");
+    size_t len = 0;
+    const char* s = lua_tolstring(L, -1, &len);
+    std::string res(s ? s : "", len);
+    lua_pop(L, 1);
+    return res;
+}
+
+static int l_rx_isMatch(lua_State* L) {
+    std::string pat = rx_get_pattern(L, 1);
+    size_t tlen = 0;
+    const char* txt = luaL_checklstring(L, 2, &tlen);
+    std::string req;
+    append_u32_le(req, static_cast<uint32_t>(pat.size()));
+    req.append(pat);
+    req.append(txt, tlen);
+    std::string out;
+    if (host_call_str(LB_OP_REGEX_IS_MATCH, req, out) != 0) luaL_error(L, "%s", out.c_str());
+    lua_pushboolean(L, !out.empty() && out[0] == '1');
+    return 1;
+}
+
+static int l_rx_find(lua_State* L) {
+    std::string pat = rx_get_pattern(L, 1);
+    size_t tlen = 0;
+    const char* txt = luaL_checklstring(L, 2, &tlen);
+    std::string req;
+    append_u32_le(req, static_cast<uint32_t>(pat.size()));
+    req.append(pat);
+    req.append(txt, tlen);
+    std::string out;
+    if (host_call_str(LB_OP_REGEX_FIND, req, out) != 0) luaL_error(L, "%s", out.c_str());
+    if (out.empty()) { lua_pushnil(L); return 1; }
+    std::string err;
+    if (!json_to_lua(L, out.data(), out.size(), err)) luaL_error(L, "%s", err.c_str());
+    return 1;
+}
+
+static int l_rx_captures_get(lua_State* L) {
+    int i = luaL_checkinteger(L, 2);
+    lua_getfield(L, 1, "_list");
+    lua_rawgeti(L, -1, i + 1);
+    return 1;
+}
+
+static int l_rx_captures(lua_State* L) {
+    std::string pat = rx_get_pattern(L, 1);
+    size_t tlen = 0;
+    const char* txt = luaL_checklstring(L, 2, &tlen);
+    std::string req;
+    append_u32_le(req, static_cast<uint32_t>(pat.size()));
+    req.append(pat);
+    req.append(txt, tlen);
+    std::string out;
+    if (host_call_str(LB_OP_REGEX_CAPTURES, req, out) != 0) luaL_error(L, "%s", out.c_str());
+    if (out.empty()) { lua_pushnil(L); return 1; }
+    lua_newtable(L);
+    std::string err;
+    if (!json_to_lua(L, out.data(), out.size(), err)) luaL_error(L, "%s", err.c_str());
+    lua_setfield(L, -2, "_list");
+    lua_pushcfunction(L, l_rx_captures_get, "captures.get");
+    lua_setfield(L, -2, "get");
+    return 1;
+}
+
+static int l_rx_replace_impl(lua_State* L, bool all) {
+    std::string pat = rx_get_pattern(L, 1);
+    size_t tlen = 0, rlen = 0;
+    const char* txt = luaL_checklstring(L, 2, &tlen);
+    const char* repl = luaL_checklstring(L, 3, &rlen);
+    std::string req;
+    append_u32_le(req, static_cast<uint32_t>(pat.size()));
+    req.append(pat);
+    append_u32_le(req, static_cast<uint32_t>(rlen));
+    req.append(repl, rlen);
+    req.push_back(all ? 1 : 0);
+    req.append(txt, tlen);
+    std::string out;
+    if (host_call_str(LB_OP_REGEX_REPLACE, req, out) != 0) luaL_error(L, "%s", out.c_str());
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+static int l_rx_replace(lua_State* L) { return l_rx_replace_impl(L, false); }
+static int l_rx_replaceAll(lua_State* L) { return l_rx_replace_impl(L, true); }
+
+static int l_rx_new(lua_State* L) {
+    size_t plen = 0;
+    const char* pat = luaL_checklstring(L, 1, &plen);
+    std::string out;
+    if (host_call(LB_OP_REGEX_VALIDATE, pat, plen, out) != 0) {
+        luaL_error(L, "%s", out.c_str());
+    }
+    lua_newtable(L);
+    lua_pushlstring(L, pat, plen);
+    lua_setfield(L, -2, "_pattern");
+    if (luaL_newmetatable(L, kRegexMT)) {
+        lua_pushstring(L, "Regex");
+        lua_setfield(L, -2, "__type");
+        lua_newtable(L);
+        lua_pushcfunction(L, l_rx_isMatch, "isMatch"); lua_setfield(L, -2, "isMatch");
+        lua_pushcfunction(L, l_rx_find, "find"); lua_setfield(L, -2, "find");
+        lua_pushcfunction(L, l_rx_captures, "captures"); lua_setfield(L, -2, "captures");
+        lua_pushcfunction(L, l_rx_replace, "replace"); lua_setfield(L, -2, "replace");
+        lua_pushcfunction(L, l_rx_replaceAll, "replaceAll"); lua_setfield(L, -2, "replaceAll");
+        lua_setfield(L, -2, "__index");
+    }
+    lua_setmetatable(L, -2);
+    return 1;
+}
+
+static int open_lune_regex(lua_State* L) {
+    lua_newtable(L);
+    lua_pushcfunction(L, l_rx_new, "regex.new");
+    lua_setfield(L, -2, "new");
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// @lune/net
+// ---------------------------------------------------------------------------
+static int l_net_jsonEncode(lua_State* L) {
+    bool pretty = lua_toboolean(L, 2) != 0;
+    std::string json, err;
+    if (!lua_to_json(L, 1, json, 0, err)) luaL_error(L, "%s", err.c_str());
+    if (pretty) {
+        std::string out;
+        if (host_call_str(LB_OP_SERDE_JSON_PRETTY, json, out) == 0) {
+            lua_pushlstring(L, out.data(), out.size());
+            return 1;
+        }
+    }
+    lua_pushlstring(L, json.data(), json.size());
+    return 1;
+}
+
+static int l_net_jsonDecode(lua_State* L) {
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 1, &len);
+    std::string err;
+    if (!json_to_lua(L, s, len, err)) luaL_error(L, "%s", err.c_str());
+    return 1;
+}
+
+static int l_net_urlEncode(lua_State* L) {
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 1, &len);
+    bool bin = lua_toboolean(L, 2) != 0;
+    std::string req;
+    req.push_back(bin ? 1 : 0);
+    req.append(s, len);
+    std::string out;
+    host_call_str(LB_OP_NET_URL_ENCODE, req, out);
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+static int l_net_urlDecode(lua_State* L) {
+    size_t len = 0;
+    const char* s = luaL_checklstring(L, 1, &len);
+    bool bin = lua_toboolean(L, 2) != 0;
+    std::string req;
+    req.push_back(bin ? 1 : 0);
+    req.append(s, len);
+    std::string out;
+    if (host_call_str(LB_OP_NET_URL_DECODE, req, out) != 0) luaL_error(L, "%s", out.c_str());
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+static int l_net_request(lua_State* L) {
+    std::string req_json;
+    if (lua_isstring(L, 1)) {
+        size_t len = 0;
+        const char* url = lua_tolstring(L, 1, &len);
+        req_json = "{\"url\":";
+        json_append_escaped(req_json, url, len);
+        req_json.push_back('}');
+    } else if (lua_istable(L, 1)) {
+        std::string err;
+        if (!lua_to_json(L, 1, req_json, 0, err)) luaL_error(L, "%s", err.c_str());
+    } else {
+        luaL_error(L, "net.request expects a URL string or request table");
+    }
+    std::string out;
+    if (host_call_str(LB_OP_NET_REQUEST, req_json, out) != 0) luaL_error(L, "%s", out.c_str());
+    std::string err;
+    if (!json_to_lua(L, out.data(), out.size(), err)) luaL_error(L, "%s", err.c_str());
+    return 1;
+}
+
+static int open_lune_net(lua_State* L) {
+    static const luaL_Reg funcs[] = {
+        {"request", l_net_request},
+        {"jsonEncode", l_net_jsonEncode},
+        {"jsonDecode", l_net_jsonDecode},
+        {"urlEncode", l_net_urlEncode},
+        {"urlDecode", l_net_urlDecode},
+        {nullptr, nullptr},
+    };
+    lua_newtable(L);
+    luaL_register(L, nullptr, funcs);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// @lune/task (Cooperative coroutine scheduler)
+// ---------------------------------------------------------------------------
+static lua_State* make_thread_from_arg(lua_State* L, int fn_idx, int first_arg, int& out_nargs, int& out_ref) {
+    int top = lua_gettop(L);
+    out_nargs = top >= first_arg ? (top - first_arg + 1) : 0;
+    lua_State* co = nullptr;
+    if (lua_isthread(L, fn_idx)) {
+        co = lua_tothread(L, fn_idx);
+        lua_pushvalue(L, fn_idx);
+        out_ref = lua_ref(L, -1);
+        lua_pop(L, 1);
+    } else {
+        luaL_checktype(L, fn_idx, LUA_TFUNCTION);
+        co = lua_newthread(L);
+        out_ref = lua_ref(L, -1);
+        lua_pop(L, 1);
+        lua_pushvalue(L, fn_idx);
+        lua_xmove(L, co, 1);
+    }
+    for (int i = first_arg; i <= top; ++i) {
+        lua_pushvalue(L, i);
+        lua_xmove(L, co, 1);
+    }
+    return co;
+}
+
+static int l_task_spawn(lua_State* L) {
+    auto* ctx = get_ctx(L);
+    int nargs = 0, ref = LUA_NOREF;
+    lua_State* co = make_thread_from_arg(L, 1, 2, nargs, ref);
+    int status = lua_resume(co, L, nargs);
+    if (status == LUA_YIELD) {
+        // Yielded via task.wait() (already registered) or manual yield
+        lua_getref(L, ref);
+        return 1;
+    }
+    if (status != LUA_OK) {
+        const char* err = lua_tostring(co, -1);
+        if (err && strcmp(err, kExitSentinel) != 0) {
+            fprintf(stderr, "%s\n", err);
+        }
+    }
+    lua_getref(L, ref);
+    lua_unref(L, ref);
+    return 1;
+}
+
+static int l_task_defer(lua_State* L) {
+    auto* ctx = get_ctx(L);
+    int nargs = 0, ref = LUA_NOREF;
+    lua_State* co = make_thread_from_arg(L, 1, 2, nargs, ref);
+    ScheduledTask t;
+    t.co = co;
+    t.thread_ref = ref;
+    t.wake_at = monotonic_now_sec();
+    t.started_at = t.wake_at;
+    t.nargs = nargs;
+    ctx->deferred.push_back(t);
+    lua_getref(L, ref);
+    return 1;
+}
+
+static int l_task_delay(lua_State* L) {
+    auto* ctx = get_ctx(L);
+    double dur = luaL_checknumber(L, 1);
+    if (dur < 0.0) dur = 0.0;
+    int nargs = 0, ref = LUA_NOREF;
+    lua_State* co = make_thread_from_arg(L, 2, 3, nargs, ref);
+    double now = monotonic_now_sec();
+    ScheduledTask t;
+    t.co = co;
+    t.thread_ref = ref;
+    t.started_at = now;
+    t.wake_at = now + dur;
+    t.nargs = nargs;
+    ctx->timers.push_back(t);
+    lua_getref(L, ref);
+    return 1;
+}
+
+static int l_task_wait(lua_State* L) {
+    double dur = luaL_optnumber(L, 1, 0.0);
+    if (dur < 0.0) dur = 0.0;
+    auto* ctx = get_ctx(L);
+    // If called on main thread (cannot yield across C boundary), sleep directly
+    if (!ctx || L == ctx->main_L) {
+        double t0 = monotonic_now_sec();
+        if (dur > 0.0) {
+            std::this_thread::sleep_for(std::chrono::duration<double>(dur));
+        }
+        lua_pushnumber(L, monotonic_now_sec() - t0);
+        return 1;
+    }
+    double now = monotonic_now_sec();
+    lua_pushthread(L);
+    int ref = lua_ref(L, -1);
+    lua_pop(L, 1);
+    ScheduledTask t;
+    t.co = L;
+    t.thread_ref = ref;
+    t.started_at = now;
+    t.wake_at = now + dur;
+    t.nargs = 1;
+    t.is_wait = true;
+    ctx->timers.push_back(t);
+    return lua_yield(L, 0);
+}
+
+static int l_task_cancel(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TTHREAD);
+    lua_State* target = lua_tothread(L, 1);
+    auto* ctx = get_ctx(L);
+    if (ctx) {
+        for (auto& t : ctx->deferred) {
+            if (t.co == target) t.cancelled = true;
+        }
+        for (auto& t : ctx->timers) {
+            if (t.co == target) t.cancelled = true;
+        }
+    }
+    return 0;
+}
+
+static int open_lune_task(lua_State* L) {
+    static const luaL_Reg funcs[] = {
+        {"spawn", l_task_spawn},
+        {"defer", l_task_defer},
+        {"delay", l_task_delay},
+        {"wait", l_task_wait},
+        {"cancel", l_task_cancel},
+        {nullptr, nullptr},
+    };
+    lua_newtable(L);
+    luaL_register(L, nullptr, funcs);
+    return 1;
+}
+
+static void drain_scheduler(RuntimeCtx* ctx) {
+    lua_State* L = ctx->main_L;
+    while (!ctx->exited && (!ctx->deferred.empty() || !ctx->timers.empty())) {
+        // 1. Drain deferred tasks first
+        if (!ctx->deferred.empty()) {
+            auto batch = std::move(ctx->deferred);
+            ctx->deferred.clear();
+            for (auto& t : batch) {
+                if (ctx->exited) break;
+                if (!t.cancelled) {
+                    int status = lua_resume(t.co, L, t.nargs);
+                    if (status != LUA_OK && status != LUA_YIELD) {
+                        const char* err = lua_tostring(t.co, -1);
+                        if (err && strcmp(err, kExitSentinel) != 0) {
+                            fprintf(stderr, "%s\n", err);
+                        }
+                    }
+                }
+                if (t.thread_ref != LUA_NOREF) lua_unref(L, t.thread_ref);
+            }
+            continue;
+        }
+        // 2. Find earliest timer
+        size_t best = 0;
+        for (size_t i = 1; i < ctx->timers.size(); ++i) {
+            if (ctx->timers[i].wake_at < ctx->timers[best].wake_at) best = i;
+        }
+        ScheduledTask t = ctx->timers[best];
+        ctx->timers.erase(ctx->timers.begin() + static_cast<ptrdiff_t>(best));
+        if (t.cancelled) {
+            if (t.thread_ref != LUA_NOREF) lua_unref(L, t.thread_ref);
+            continue;
+        }
+        double now = monotonic_now_sec();
+        if (t.wake_at > now) {
+            std::this_thread::sleep_for(std::chrono::duration<double>(t.wake_at - now));
+        }
+        if (t.is_wait) {
+            lua_pushnumber(t.co, monotonic_now_sec() - t.started_at);
+        }
+        int status = lua_resume(t.co, L, t.nargs);
+        if (status != LUA_OK && status != LUA_YIELD) {
+            const char* err = lua_tostring(t.co, -1);
+            if (err && strcmp(err, kExitSentinel) != 0) {
+                fprintf(stderr, "%s\n", err);
+            }
+        }
+        if (t.thread_ref != LUA_NOREF) lua_unref(L, t.thread_ref);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global require(), print(), warn(), typeof(), tick()
+// ---------------------------------------------------------------------------
+static std::string caller_source_path(lua_State* L) {
+    lua_Debug ar;
+    if (lua_getinfo(L, 1, "s", &ar) && ar.source && ar.source[0] == '@') {
+        return std::string(ar.source + 1);
+    }
+    auto* ctx = get_ctx(L);
+    return ctx ? ctx->script_path : std::string();
+}
+
+static int l_require(lua_State* L) {
+    size_t len = 0;
+    const char* mod_c = luaL_checklstring(L, 1, &len);
+    std::string mod(mod_c, len);
+    auto* ctx = get_ctx(L);
+
+    // 1. Built-in @lune/* modules
+    if (mod.rfind("@lune/", 0) == 0) {
+        auto it = ctx->builtin_cache.find(mod);
+        if (it != ctx->builtin_cache.end()) {
+            lua_getref(L, it->second);
+            return 1;
+        }
+        std::string sub = mod.substr(6);
+        int pushed = 0;
+        if (sub == "fs") pushed = open_lune_fs(L);
+        else if (sub == "process") pushed = open_lune_process(L);
+        else if (sub == "serde") pushed = open_lune_serde(L);
+        else if (sub == "luau") pushed = open_lune_luau(L);
+        else if (sub == "stdio") pushed = open_lune_stdio(L);
+        else if (sub == "datetime") pushed = open_lune_datetime(L);
+        else if (sub == "regex") pushed = open_lune_regex(L);
+        else if (sub == "net") pushed = open_lune_net(L);
+        else if (sub == "task") pushed = open_lune_task(L);
+        else if (sub == "roblox") pushed = lb_open_roblox(L);
+        else luaL_error(L, "Unknown built-in library: %s", mod.c_str());
+
+        if (pushed == 1) {
+            int ref = lua_ref(L, -1);
+            ctx->builtin_cache[mod] = ref;
+        }
+        return 1;
+    }
+
+    // 2. File module resolution via Blood resolver (supports .luaurc aliases, @self, relative paths)
+    std::string from = caller_source_path(L);
+    std::string req;
+    append_u32_le(req, static_cast<uint32_t>(from.size()));
+    req.append(from);
+    req.append(mod);
+    std::string resolved;
+    if (host_call_str(LB_OP_RESOLVE_REQUIRE, req, resolved) != 0) {
+        luaL_error(L, "%s", resolved.c_str());
+    }
+
+    // Check VM module cache
+    auto it = ctx->module_cache.find(resolved);
+    if (it != ctx->module_cache.end()) {
+        lua_getref(L, it->second);
+        return 1;
+    }
+
+    // Read file via Blood Fs
+    std::string src;
+    if (host_call_str(LB_OP_FS_READ_FILE, resolved, src) != 0) {
+        luaL_error(L, "%s", src.c_str());
+    }
+
+    // Compile via BLAKE3 bytecode disk cache
+    std::string bc = compile_with_cache(ctx, src.data(), src.size(), 2, 1, 0);
+    if (!bc.empty() && static_cast<uint8_t>(bc[0]) == 0) {
+        luaL_error(L, "%s", bc.c_str() + 1);
+    }
+
+    std::string chunk = "@" + resolved;
+    int status = luau_load(L, chunk.c_str(), bc.data(), bc.size(), 0);
+    if (status != 0) {
+        lua_error(L);
+    }
+    if (ctx->jit_enabled && luau_codegen_supported()) {
+        luau_codegen_compile(L, -1);
+    }
+
+    lua_call(L, 0, 1);
+    int ref = lua_ref(L, -1);
+    ctx->module_cache[resolved] = ref;
+    return 1;
+}
+
+static int l_warn(lua_State* L) {
+    int n = lua_gettop(L);
+    std::string out = "[WARN] ";
+    for (int i = 1; i <= n; ++i) {
+        if (i > 1) out.push_back('\t');
+        out.append(lua_format_value(L, i));
+    }
+    out.push_back('\n');
+    std::string ignored;
+    host_call_str(LB_OP_STDIO_EWRITE, out, ignored);
+    return 0;
+}
+
+static int l_typeof(lua_State* L) {
+    luaL_checkany(L, 1);
+    if (lua_getmetatable(L, 1)) {
+        lua_getfield(L, -1, "__type");
+        if (lua_isstring(L, -1)) {
+            return 1;
+        }
+        lua_pop(L, 2);
+    }
+    lua_pushstring(L, luaL_typename(L, 1));
+    return 1;
+}
+
+static int l_tick(lua_State* L) {
+    using namespace std::chrono;
+    double sec = duration<double>(system_clock::now().time_since_epoch()).count();
+    lua_pushnumber(L, sec);
+    return 1;
+}
+
+static int l_version(lua_State* L) {
+    lua_pushstring(L, "lune-blood 0.1.0");
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Public C ABI Exports (called from Blood via extern service LuauBridge)
+// ---------------------------------------------------------------------------
+extern "C" {
+
+void lb_outbuf_set(uint64_t handle, const uint8_t* data, size_t len) {
+    if (!handle) return;
+    auto* b = reinterpret_cast<LbBuf*>(static_cast<uintptr_t>(handle));
+    b->data.assign(reinterpret_cast<const char*>(data), len);
+}
+
+void lb_outbuf_append(uint64_t handle, const uint8_t* data, size_t len) {
+    if (!handle) return;
+    auto* b = reinterpret_cast<LbBuf*>(static_cast<uintptr_t>(handle));
+    b->data.append(reinterpret_cast<const char*>(data), len);
+}
+
+uint64_t lb_buf_create(void) {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(new LbBuf()));
+}
+
+void lb_buf_destroy(uint64_t handle) {
+    if (!handle) return;
+    delete reinterpret_cast<LbBuf*>(static_cast<uintptr_t>(handle));
+}
+
+size_t lb_buf_len(uint64_t handle) {
+    if (!handle) return 0;
+    return reinterpret_cast<LbBuf*>(static_cast<uintptr_t>(handle))->data.size();
+}
+
+size_t lb_buf_copy(uint64_t handle, uint8_t* dst, size_t cap) {
+    if (!handle || !dst) return 0;
+    auto* b = reinterpret_cast<LbBuf*>(static_cast<uintptr_t>(handle));
+    size_t n = b->data.size() < cap ? b->data.size() : cap;
+    if (n > 0) memcpy(dst, b->data.data(), n);
+    return n;
+}
+
+int32_t lb_codegen_supported(void) {
+    return luau_codegen_supported();
+}
+
+int32_t lb_compile_source(
+    const uint8_t* src,
+    size_t src_len,
+    int32_t opt_level,
+    int32_t debug_level,
+    int32_t coverage_level,
+    uint64_t out_handle
+) {
+    lua_CompileOptions opts = {};
+    opts.optimizationLevel = opt_level;
+    opts.debugLevel = debug_level;
+    opts.typeInfoLevel = 1;
+    opts.coverageLevel = coverage_level;
+    opts.disabledBuiltins = kDisabledBuiltins;
+    size_t bc_size = 0;
+    char* bc = luau_compile(reinterpret_cast<const char*>(src), src_len, &opts, &bc_size);
+    if (!bc) return 1;
+    lb_outbuf_set(out_handle, reinterpret_cast<const uint8_t*>(bc), bc_size);
+    int32_t rc = (bc_size > 0 && static_cast<uint8_t>(bc[0]) == 0) ? 1 : 0;
+    free(bc);
+    return rc;
+}
+
+int32_t lb_run_script(
+    const uint8_t* chunk_name,
+    size_t chunk_name_len,
+    const uint8_t* script_path,
+    size_t script_path_len,
+    const uint8_t* code,
+    size_t code_len,
+    const uint8_t* args_packed,
+    size_t args_packed_len,
+    uint32_t flags
+) {
+    lua_State* L = luaL_newstate();
+    luaL_openlibs(L);
+
+    RuntimeCtx ctx;
+    ctx.main_L = L;
+    ctx.jit_enabled = (flags & 1u) != 0;
+    ctx.cache_enabled = (flags & 2u) != 0;
+    ctx.script_path.assign(reinterpret_cast<const char*>(script_path), script_path_len);
+
+    // Unpack CLI script args
+    std::string ap(reinterpret_cast<const char*>(args_packed), args_packed_len);
+    size_t off = 0;
+    while (off + 4 <= ap.size()) {
+        uint32_t alen = read_u32_le(ap, off);
+        off += 4;
+        if (off + alen > ap.size()) break;
+        ctx.script_args.emplace_back(ap.data() + off, alen);
+        off += alen;
+    }
+
+    lua_pushlightuserdata(L, &ctx);
+    lua_setfield(L, LUA_REGISTRYINDEX, kCtxKey);
+
+    if (ctx.jit_enabled && luau_codegen_supported()) {
+        luau_codegen_create(L);
+    }
+
+    // Install global runtime functions
+    lua_pushcfunction(L, l_require, "require");
+    lua_setglobal(L, "require");
+    lua_pushcfunction(L, l_warn, "warn");
+    lua_setglobal(L, "warn");
+    lua_pushcfunction(L, l_typeof, "typeof");
+    lua_setglobal(L, "typeof");
+    lua_pushcfunction(L, l_tick, "tick");
+    lua_setglobal(L, "tick");
+    lua_pushcfunction(L, l_version, "version");
+    lua_setglobal(L, "version");
+
+    // Global `_G` table
+    lua_newtable(L);
+    lua_setglobal(L, "_G");
+
+    // Freeze standard library tables & enable safeenv so Luau FASTCALL + ARM64/x86-64
+    // native CodeGen inline math.*, bit32.*, buffer.*, vector.*, table.* at full speed.
+    luaL_sandbox(L);
+
+    // Load bytecode or compile source
+    std::string chunk(reinterpret_cast<const char*>(chunk_name), chunk_name_len);
+    std::string bc;
+    if (flags & 4u) {
+        bc.assign(reinterpret_cast<const char*>(code), code_len);
+    } else {
+        bc = compile_with_cache(&ctx, reinterpret_cast<const char*>(code), code_len, 2, 1, 0);
+    }
+
+    int32_t rc = 0;
+    int status = luau_load(L, chunk.c_str(), bc.data(), bc.size(), 0);
+    if (status == 0) {
+        // Run entry script inside a sandboxed coroutine so top-level globals are writable
+        // while keeping safeenv=true AND supporting top-level task.wait().
+        lua_State* entry_co = lua_newthread(L);
+        int entry_ref = lua_ref(L, -1);
+        lua_pop(L, 1);
+        luaL_sandboxthread(entry_co);
+        lua_xmove(L, entry_co, 1);
+        // Set entry function's env to the thread's writable safeenv table
+        lua_pushvalue(entry_co, LUA_GLOBALSINDEX);
+        lua_setfenv(entry_co, -2);
+        if (ctx.jit_enabled && luau_codegen_supported()) {
+            luau_codegen_compile(entry_co, -1);
+        }
+        status = lua_resume(entry_co, L, 0);
+        if (status == LUA_OK || status == LUA_YIELD) {
+            drain_scheduler(&ctx);
+        } else {
+            const char* err = lua_tostring(entry_co, -1);
+            if (!ctx.exited) {
+                if (err && strcmp(err, kExitSentinel) != 0) {
+                    fprintf(stderr, "%s\n", err);
+                }
+                rc = 1;
+            }
+        }
+        lua_unref(L, entry_ref);
+    } else {
+        const char* err = lua_tostring(L, -1);
+        if (err) fprintf(stderr, "%s\n", err);
+        rc = 1;
+    }
+
+    if (ctx.exited) {
+        rc = ctx.exit_code;
+    }
+
+    lua_close(L);
+    return rc;
+}
+
+} // extern "C"

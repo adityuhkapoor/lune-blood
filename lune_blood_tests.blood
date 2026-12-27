@@ -1,0 +1,75 @@
+namespace lune_blood
+
+test "blake3 cache key deterministic and sensitive" {
+    let k1 = cache_key(2u8, 1u8, "return 42")
+    let k2 = cache_key(2u8, 1u8, "return 42")
+    let k3 = cache_key(2u8, 1u8, "return 43")
+    let k4 = cache_key(1u8, 1u8, "return 42")
+    assert k1.len() == 64u64
+    assert k1 == k2
+    assert k1 != k3
+    assert k1 != k4
+}
+
+test "serde hash algorithms" {
+    assert serde_hash("sha256", "hello")? == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    assert serde_hash("md5", "hello")? == "5d41402abc4b2a76b9719d911017c592"
+    assert serde_hash("sha1", "hello")? == "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"
+    let b3 = serde_hash("blake3", "hello")?
+    assert b3.len() == 64u64
+    let hm = serde_hmac("sha256", "secret", "hello")?
+    assert hm.len() == 64u64
+}
+
+test "serde compression roundtrip gzip zlib zstd" {
+    let payload = "lune-blood fast native compression test payload repeated repeated repeated 1234567890"
+    let gz = serde_compress("gzip", -1i32, payload)?
+    let gz_back = serde_decompress("gzip", gz)?
+    assert std.text.from_utf8_slice(gz_back)? == payload
+
+    let zl = serde_compress("zlib", -1i32, payload)?
+    let zl_back = serde_decompress("zlib", zl)?
+    assert std.text.from_utf8_slice(zl_back)? == payload
+
+    let zs = serde_compress("zstd", -1i32, payload)?
+    let zs_back = serde_decompress("zstd", zs)?
+    assert std.text.from_utf8_slice(zs_back)? == payload
+}
+
+test "serde toml and yaml roundtrip" {
+    let toml_in = "name = \"lune-blood\"\nport = 8080\nenabled = true\n"
+    let j = serde_toml_to_json(toml_in)?
+    let v = std.json.Value.parse(j)?
+    assert v.get("name")?.as_str() == .Some("lune-blood")
+    assert v.get("port")?.as_i64() == .Some(8080i64)
+    let toml_out = serde_json_to_toml(j)?
+    assert toml_out.contains("lune-blood")
+
+    let yaml_in = "host: localhost\ncount: 42\nactive: true\n"
+    let yj = serde_yaml_to_json(yaml_in)?
+    let yv = std.json.Value.parse(yj)?
+    assert yv.get("host")?.as_str() == .Some("localhost")
+    assert yv.get("count")?.as_i64() == .Some(42i64)
+}
+
+test "datetime iso roundtrip" {
+    let sec = dt_from_iso("2026-01-15T12:30:45Z")?
+    let iso = dt_to_iso(sec)?
+    assert iso.starts_with("2026-01-15T12:30:45")
+}
+
+test "regex match find replace" {
+    assert rx_is_match("[0-9]+", "abc123def")?
+    assert !rx_is_match("^[0-9]+$", "abc123")?
+    let rep1 = rx_replace("[0-9]+", "#", false, "a1b22c333")?
+    assert rep1 == "a#b22c333"
+    let rep_all = rx_replace("[0-9]+", "#", true, "a1b22c333")?
+    assert rep_all == "a#b#c#"
+}
+
+test "net url encode decode" {
+    let enc = net_url_encode(false, "hello world/a+b=c")
+    assert enc.contains("%20")
+    let dec = net_url_decode(false, enc)?
+    assert std.text.from_utf8_slice(dec)? == "hello world/a+b=c"
+}

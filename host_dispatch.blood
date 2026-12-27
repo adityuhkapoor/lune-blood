@@ -1,0 +1,542 @@
+namespace lune_blood
+
+// Unified @export("lb_blood_dispatch") entrypoint invoked synchronously by csrc/luau_bridge.cpp.
+// Routes every @lune/* host operation, BLAKE3 bytecode cache lookup/store, and require() resolution
+// to native compiled Blood modules.
+
+priv fn read_u32_le(b: [u8], off: u64) -> u64 {
+    if off + 4u64 > b.len() {
+        return 0u64
+    }
+    b[off].to_u64()
+        | (b[off + 1u64].to_u64() << 8u64)
+        | (b[off + 2u64].to_u64() << 16u64)
+        | (b[off + 3u64].to_u64() << 24u64)
+}
+
+priv fn read_i32_le(b: [u8], off: u64) -> i32 {
+    read_u32_le(b, off).to_i32()
+}
+
+priv fn slice_to_str(b: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(b)?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b),
+    }
+}
+
+priv fn set_err(out_handle: u64, msg: str) -> i32 needs { LuauBridge } {
+    LuauBridge.outbuf_set(out_handle, msg)
+    1i32
+}
+
+priv fn dispatch_inner(op: u32, req: [u8], out_handle: u64) -> i32
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, LuauBridge }
+{
+    // --- Bytecode cache & require resolver (1..19) ---
+    if op == 1u32 {
+        // LB_OP_CACHE_GET: [opt:u8, dbg:u8, src...]
+        if req.len() < 2u64 { return 1i32 }
+        let opt = req[0]
+        let dbg = req[1]
+        match cache_get(opt, dbg, req[2..req.len()]) {
+            .Some(bc) => {
+                LuauBridge.outbuf_set(out_handle, bc)
+                return 0i32
+            }
+            .None => { return 1i32 }
+        }
+    }
+    if op == 2u32 {
+        // LB_OP_CACHE_PUT: [opt:u8, dbg:u8, src_len:u32, src..., bc...]
+        if req.len() < 6u64 { return 1i32 }
+        let opt = req[0]
+        let dbg = req[1]
+        let src_len = read_u32_le(req, 2u64)
+        let bc_off = 6u64 + src_len
+        if bc_off > req.len() { return 1i32 }
+        cache_put(opt, dbg, req[6..bc_off], req[bc_off..req.len()])
+        return 0i32
+    }
+    if op == 3u32 {
+        // LB_OP_RESOLVE_REQUIRE: [from_len:u32, from..., req_path...]
+        if req.len() < 4u64 { return set_err(out_handle, "invalid require request") }
+        let from_len = read_u32_le(req, 0u64)
+        let path_off = 4u64 + from_len
+        if path_off > req.len() { return set_err(out_handle, "truncated require request") }
+        let from_file = slice_to_str(req[4..path_off])
+        let req_path = slice_to_str(req[path_off..req.len()])
+        try {
+            let resolved = resolve_require(from_file, req_path)?
+            LuauBridge.outbuf_set(out_handle, resolved)
+            return 0i32
+        } catch {
+            std.NotFound => {
+                return set_err(out_handle, "Module not found: ${req_path}")
+            }
+        }
+    }
+
+    // --- @lune/fs (20..39) ---
+    if op == 20u32 {
+        let p = slice_to_str(req)
+        try {
+            let data = fs_read_file(p)?
+            LuauBridge.outbuf_set(out_handle, data)
+            return 0i32
+        } catch {
+            std.sys.IoError { .. } => { return set_err(out_handle, "Failed to read file: ${p}") }
+        }
+    }
+    if op == 21u32 {
+        if req.len() < 4u64 { return set_err(out_handle, "invalid writeFile request") }
+        let plen = read_u32_le(req, 0u64)
+        let doff = 4u64 + plen
+        if doff > req.len() { return set_err(out_handle, "truncated writeFile request") }
+        let p = slice_to_str(req[4..doff])
+        try {
+            fs_write_file(p, req[doff..req.len()])?
+            return 0i32
+        } catch {
+            std.sys.IoError { .. } => { return set_err(out_handle, "Failed to write file: ${p}") }
+        }
+    }
+    if op == 22u32 {
+        let p = slice_to_str(req)
+        try {
+            let names = fs_read_dir(p)?
+            let packed = std.bytes.Bytes.with_capacity(256u64)
+            for name in names {
+                packed.push_u32_le(name.len().to_u32())
+                packed.push_str(name)
+            }
+            LuauBridge.outbuf_set(out_handle, packed.view_of())
+            return 0i32
+        } catch {
+            std.sys.IoError { .. } => { return set_err(out_handle, "Failed to read dir: ${p}") }
+        }
+    }
+    if op == 23u32 {
+        let p = slice_to_str(req)
+        try {
+            fs_write_dir(p)?
+            return 0i32
+        } catch {
+            std.sys.IoError { .. } => { return set_err(out_handle, "Failed to create dir: ${p}") }
+        }
+    }
+    if op == 24u32 {
+        let p = slice_to_str(req)
+        try {
+            fs_remove_file(p)?
+            return 0i32
+        } catch {
+            std.sys.IoError { .. } => { return set_err(out_handle, "Failed to remove file: ${p}") }
+        }
+    }
+    if op == 25u32 {
+        let p = slice_to_str(req)
+        try {
+            fs_remove_dir(p)?
+            return 0i32
+        } catch {
+            std.sys.IoError { .. } => { return set_err(out_handle, "Failed to remove dir: ${p}") }
+        }
+    }
+    if op == 26u32 {
+        let p = slice_to_str(req)
+        LuauBridge.outbuf_set(out_handle, if fs_is_file(p) { "1" } else { "0" })
+        return 0i32
+    }
+    if op == 27u32 {
+        let p = slice_to_str(req)
+        LuauBridge.outbuf_set(out_handle, if fs_is_dir(p) { "1" } else { "0" })
+        return 0i32
+    }
+    if op == 28u32 || op == 29u32 {
+        if req.len() < 9u64 { return set_err(out_handle, "invalid copy/move request") }
+        let flen = read_u32_le(req, 0u64)
+        let to_len_off = 4u64 + flen
+        if to_len_off + 4u64 > req.len() { return set_err(out_handle, "truncated copy/move request") }
+        let tlen = read_u32_le(req, to_len_off)
+        let to_off = to_len_off + 4u64
+        let ov_off = to_off + tlen
+        if ov_off >= req.len() { return set_err(out_handle, "truncated copy/move request") }
+        let from_p = slice_to_str(req[4..to_len_off])
+        let to_p = slice_to_str(req[to_off..ov_off])
+        let overwrite = req[ov_off] != 0u8
+        try {
+            if op == 28u32 {
+                fs_copy(from_p, to_p, overwrite)?
+            } else {
+                fs_move(from_p, to_p, overwrite)?
+            }
+            return 0i32
+        } catch {
+            std.sys.IoError { .. } => { return set_err(out_handle, "Failed copy/move from ${from_p} to ${to_p}") }
+        }
+    }
+    if op == 30u32 {
+        let p = slice_to_str(req)
+        let meta = fs_metadata_json(p)
+        LuauBridge.outbuf_set(out_handle, meta)
+        return 0i32
+    }
+
+    // --- @lune/process (40..59) ---
+    if op == 40u32 {
+        LuauBridge.outbuf_set(out_handle, proc_cwd())
+        return 0i32
+    }
+    if op == 41u32 {
+        let packed = proc_env_all_packed()
+        LuauBridge.outbuf_set(out_handle, packed)
+        return 0i32
+    }
+    if op == 42u32 {
+        let k = slice_to_str(req)
+        match proc_env_get(k) {
+            .Some(v) => {
+                LuauBridge.outbuf_set(out_handle, v)
+                return 0i32
+            }
+            .None => { return 1i32 }
+        }
+    }
+    if op == 44u32 {
+        let req_s = slice_to_str(req)
+        try {
+            let resp = proc_exec_json(req_s)?
+            LuauBridge.outbuf_set(out_handle, resp)
+            return 0i32
+        } catch {
+            std.json.Bad { .. } => { return set_err(out_handle, "Invalid process.exec arguments") }
+            std.sys.IoError { .. } => { return set_err(out_handle, "Failed to spawn process") }
+            std.NotFound => { return set_err(out_handle, "Missing program in process.exec") }
+        }
+    }
+    if op == 45u32 {
+        LuauBridge.outbuf_set(out_handle, proc_os_info_json())
+        return 0i32
+    }
+
+    // --- @lune/serde (60..79) ---
+    if op == 60u32 {
+        let s = slice_to_str(req)
+        try {
+            let pretty = serde_json_pretty(s)?
+            LuauBridge.outbuf_set(out_handle, pretty)
+            return 0i32
+        } catch {
+            std.json.Bad { .. } => { return set_err(out_handle, "Invalid JSON for pretty formatting") }
+        }
+    }
+    if op == 61u32 {
+        let s = slice_to_str(req)
+        try {
+            let j = serde_toml_to_json(s)?
+            LuauBridge.outbuf_set(out_handle, j)
+            return 0i32
+        } catch {
+            toml.Error { .. } => { return set_err(out_handle, "Failed to decode TOML") }
+        }
+    }
+    if op == 62u32 {
+        let s = slice_to_str(req)
+        try {
+            let t = serde_json_to_toml(s)?
+            LuauBridge.outbuf_set(out_handle, t)
+            return 0i32
+        } catch {
+            std.json.Bad { .. } => { return set_err(out_handle, "Failed to encode TOML (bad JSON)") }
+            std.Malformed { .. } => { return set_err(out_handle, "Failed to encode TOML (utf8)") }
+        }
+    }
+    if op == 63u32 {
+        let s = slice_to_str(req)
+        try {
+            let j = serde_yaml_to_json(s)?
+            LuauBridge.outbuf_set(out_handle, j)
+            return 0i32
+        } catch {
+            std.Malformed { .. } => { return set_err(out_handle, "Failed to decode YAML") }
+        }
+    }
+    if op == 64u32 {
+        let s = slice_to_str(req)
+        try {
+            let y = serde_json_to_yaml(s)?
+            LuauBridge.outbuf_set(out_handle, y)
+            return 0i32
+        } catch {
+            std.json.Bad { .. } => { return set_err(out_handle, "Failed to encode YAML") }
+            std.Malformed { .. } => { return set_err(out_handle, "Failed to encode YAML") }
+        }
+    }
+    if op == 65u32 {
+        if req.len() < 8u64 { return set_err(out_handle, "invalid compress request") }
+        let flen = read_u32_le(req, 0u64)
+        let lvl_off = 4u64 + flen
+        if lvl_off + 4u64 > req.len() { return set_err(out_handle, "truncated compress request") }
+        let fmt = slice_to_str(req[4..lvl_off])
+        let level = read_i32_le(req, lvl_off)
+        let doff = lvl_off + 4u64
+        try {
+            let out = serde_compress(fmt, level, req[doff..req.len()])?
+            LuauBridge.outbuf_set(out_handle, out)
+            return 0i32
+        } catch {
+            std.Malformed { .. } => { return set_err(out_handle, "Unsupported compression format: ${fmt}") }
+        }
+    }
+    if op == 66u32 {
+        if req.len() < 4u64 { return set_err(out_handle, "invalid decompress request") }
+        let flen = read_u32_le(req, 0u64)
+        let doff = 4u64 + flen
+        if doff > req.len() { return set_err(out_handle, "truncated decompress request") }
+        let fmt = slice_to_str(req[4..doff])
+        try {
+            let out = serde_decompress(fmt, req[doff..req.len()])?
+            LuauBridge.outbuf_set(out_handle, out)
+            return 0i32
+        } catch {
+            std.Malformed { .. } => { return set_err(out_handle, "Failed to decompress (${fmt})") }
+        }
+    }
+    if op == 67u32 {
+        if req.len() < 4u64 { return set_err(out_handle, "invalid hash request") }
+        let alen = read_u32_le(req, 0u64)
+        let doff = 4u64 + alen
+        if doff > req.len() { return set_err(out_handle, "truncated hash request") }
+        let algo = slice_to_str(req[4..doff])
+        try {
+            let hex = serde_hash(algo, req[doff..req.len()])?
+            LuauBridge.outbuf_set(out_handle, hex)
+            return 0i32
+        } catch {
+            std.Malformed { .. } => { return set_err(out_handle, "Unsupported hash algorithm: ${algo}") }
+        }
+    }
+    if op == 68u32 {
+        if req.len() < 8u64 { return set_err(out_handle, "invalid hmac request") }
+        let alen = read_u32_le(req, 0u64)
+        let klen_off = 4u64 + alen
+        if klen_off + 4u64 > req.len() { return set_err(out_handle, "truncated hmac request") }
+        let klen = read_u32_le(req, klen_off)
+        let koff = klen_off + 4u64
+        let doff = koff + klen
+        if doff > req.len() { return set_err(out_handle, "truncated hmac request") }
+        let algo = slice_to_str(req[4..klen_off])
+        try {
+            let hex = serde_hmac(algo, req[koff..doff], req[doff..req.len()])?
+            LuauBridge.outbuf_set(out_handle, hex)
+            return 0i32
+        } catch {
+            std.Malformed { .. } => { return set_err(out_handle, "Unsupported hmac algorithm: ${algo}") }
+        }
+    }
+
+    // --- @lune/stdio (80..89) ---
+    if op == 80u32 {
+        try { stdio_write(req)? } catch { std.sys.IoError { .. } => { return 1i32 } }
+        return 0i32
+    }
+    if op == 81u32 {
+        try { stdio_ewrite(req)? } catch { std.sys.IoError { .. } => { return 1i32 } }
+        return 0i32
+    }
+    if op == 82u32 {
+        let msg = slice_to_str(req)
+        try {
+            let ans = stdio_prompt_line(msg)?
+            LuauBridge.outbuf_set(out_handle, ans)
+            return 0i32
+        } catch {
+            std.sys.IoError { .. } => { return set_err(out_handle, "stdio prompt io error") }
+            std.Malformed { .. } => { return set_err(out_handle, "stdio prompt utf8 error") }
+        }
+    }
+
+    // --- @lune/datetime (90..99) ---
+    if op == 90u32 {
+        LuauBridge.outbuf_set(out_handle, dt_now_sec_str())
+        return 0i32
+    }
+    if op == 91u32 {
+        let iso = slice_to_str(req)
+        try {
+            LuauBridge.outbuf_set(out_handle, dt_from_iso(iso)?)
+            return 0i32
+        } catch {
+            std.Malformed { .. } => { return set_err(out_handle, "Invalid ISO-8601 date: ${iso}") }
+        }
+    }
+    if op == 92u32 {
+        let s = slice_to_str(req)
+        try {
+            LuauBridge.outbuf_set(out_handle, dt_to_iso(s)?)
+            return 0i32
+        } catch {
+            std.Malformed { .. } => { return set_err(out_handle, "Invalid unix timestamp") }
+        }
+    }
+    if op == 93u32 {
+        if req.len() < 5u64 { return set_err(out_handle, "invalid datetime format request") }
+        let ulen = read_u32_le(req, 0u64)
+        let loc_off = 4u64 + ulen
+        if loc_off >= req.len() { return set_err(out_handle, "truncated datetime format request") }
+        let ustr = slice_to_str(req[4..loc_off])
+        let is_local = req[loc_off] != 0u8
+        let fmt = slice_to_str(req[(loc_off + 1u64)..req.len()])
+        try {
+            LuauBridge.outbuf_set(out_handle, dt_format(ustr, is_local, fmt)?)
+            return 0i32
+        } catch {
+            std.Malformed { .. } => { return set_err(out_handle, "Invalid datetime format input") }
+            std.sys.IoError { .. } => { return set_err(out_handle, "Local timezone lookup failed") }
+        }
+    }
+    if op == 94u32 {
+        if req.len() < 5u64 { return set_err(out_handle, "invalid datetime parts request") }
+        let ulen = read_u32_le(req, 0u64)
+        let loc_off = 4u64 + ulen
+        if loc_off >= req.len() { return set_err(out_handle, "truncated datetime parts request") }
+        let ustr = slice_to_str(req[4..loc_off])
+        let is_local = req[loc_off] != 0u8
+        try {
+            LuauBridge.outbuf_set(out_handle, dt_to_parts_json(ustr, is_local)?)
+            return 0i32
+        } catch {
+            std.Malformed { .. } => { return set_err(out_handle, "Invalid datetime timestamp") }
+            std.sys.IoError { .. } => { return set_err(out_handle, "Local timezone lookup failed") }
+        }
+    }
+    if op == 95u32 {
+        let s = slice_to_str(req)
+        try {
+            LuauBridge.outbuf_set(out_handle, dt_from_parts_json(s)?)
+            return 0i32
+        } catch {
+            std.json.Bad { .. } => { return set_err(out_handle, "Invalid datetime parts JSON") }
+            std.Malformed { .. } => { return set_err(out_handle, "Invalid date/time values") }
+            std.sys.IoError { .. } => { return set_err(out_handle, "Local timezone lookup failed") }
+        }
+    }
+
+    // --- @lune/regex (100..109) ---
+    if op == 100u32 {
+        let pat = slice_to_str(req)
+        try {
+            rx_validate(pat)?
+            return 0i32
+        } catch {
+            std.Malformed { .. } => { return set_err(out_handle, "Invalid regex pattern: ${pat}") }
+        }
+    }
+    if op == 101u32 {
+        if req.len() < 4u64 { return set_err(out_handle, "invalid regex request") }
+        let plen = read_u32_le(req, 0u64)
+        let toff = 4u64 + plen
+        if toff > req.len() { return set_err(out_handle, "truncated regex request") }
+        let pat = slice_to_str(req[4..toff])
+        let txt = slice_to_str(req[toff..req.len()])
+        try {
+            let m = rx_is_match(pat, txt)?
+            LuauBridge.outbuf_set(out_handle, if m { "1" } else { "0" })
+            return 0i32
+        } catch {
+            std.Malformed { .. } => { return set_err(out_handle, "Invalid regex pattern") }
+        }
+    }
+    if op == 102u32 {
+        if req.len() < 4u64 { return set_err(out_handle, "invalid regex find request") }
+        let plen = read_u32_le(req, 0u64)
+        let toff = 4u64 + plen
+        if toff > req.len() { return set_err(out_handle, "truncated regex find request") }
+        let pat = slice_to_str(req[4..toff])
+        let txt = slice_to_str(req[toff..req.len()])
+        try {
+            LuauBridge.outbuf_set(out_handle, rx_find_json(pat, txt)?)
+            return 0i32
+        } catch {
+            std.Malformed { .. } => { return set_err(out_handle, "Invalid regex pattern") }
+        }
+    }
+    if op == 103u32 {
+        if req.len() < 4u64 { return set_err(out_handle, "invalid regex captures request") }
+        let plen = read_u32_le(req, 0u64)
+        let toff = 4u64 + plen
+        if toff > req.len() { return set_err(out_handle, "truncated regex captures request") }
+        let pat = slice_to_str(req[4..toff])
+        let txt = slice_to_str(req[toff..req.len()])
+        try {
+            LuauBridge.outbuf_set(out_handle, rx_captures_json(pat, txt)?)
+            return 0i32
+        } catch {
+            std.Malformed { .. } => { return set_err(out_handle, "Invalid regex pattern") }
+        }
+    }
+    if op == 104u32 {
+        if req.len() < 9u64 { return set_err(out_handle, "invalid regex replace request") }
+        let plen = read_u32_le(req, 0u64)
+        let rlen_off = 4u64 + plen
+        if rlen_off + 4u64 > req.len() { return set_err(out_handle, "truncated regex replace request") }
+        let rlen = read_u32_le(req, rlen_off)
+        let roff = rlen_off + 4u64
+        let all_off = roff + rlen
+        if all_off >= req.len() { return set_err(out_handle, "truncated regex replace request") }
+        let pat = slice_to_str(req[4..rlen_off])
+        let repl = slice_to_str(req[roff..all_off])
+        let all = req[all_off] != 0u8
+        let txt = slice_to_str(req[(all_off + 1u64)..req.len()])
+        try {
+            LuauBridge.outbuf_set(out_handle, rx_replace(pat, repl, all, txt)?)
+            return 0i32
+        } catch {
+            std.Malformed { .. } => { return set_err(out_handle, "Invalid regex pattern") }
+        }
+    }
+
+    // --- @lune/net (110..119) ---
+    if op == 110u32 {
+        let req_s = slice_to_str(req)
+        try {
+            LuauBridge.outbuf_set(out_handle, net_request_json(req_s)?)
+            return 0i32
+        } catch {
+            std.json.Bad { .. } => { return set_err(out_handle, "Invalid net.request JSON") }
+            std.sys.IoError { .. } => { return set_err(out_handle, "Network request failed") }
+            std.NotFound => { return set_err(out_handle, "Missing url in net.request") }
+            std.Malformed { .. } => { return set_err(out_handle, "Invalid HTTP response") }
+        }
+    }
+    if op == 111u32 {
+        if req.len() < 1u64 { return set_err(out_handle, "invalid urlEncode request") }
+        let binary = req[0] != 0u8
+        LuauBridge.outbuf_set(out_handle, net_url_encode(binary, req[1..req.len()]))
+        return 0i32
+    }
+    if op == 112u32 {
+        if req.len() < 1u64 { return set_err(out_handle, "invalid urlDecode request") }
+        let binary = req[0] != 0u8
+        try {
+            let dec = net_url_decode(binary, req[1..req.len()])?
+            LuauBridge.outbuf_set(out_handle, dec)
+            return 0i32
+        } catch {
+            std.Malformed { .. } => { return set_err(out_handle, "Invalid percent-encoded input") }
+        }
+    }
+
+    set_err(out_handle, "Unknown host op ${op}")
+}
+
+@export("lb_blood_dispatch")
+pub fn lb_blood_dispatch(op: u32, req: [u8], out_handle: u64) -> i32 {
+    provide { std.sys.Host } {
+        provide { LuauBridge } {
+            dispatch_inner(op, req, out_handle)
+        }
+    }
+}

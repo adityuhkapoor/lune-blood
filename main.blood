@@ -1,0 +1,387 @@
+namespace lune_blood
+
+const VERSION: str = "0.1.0"
+const LUAU_VERSION: str = "0.751"
+
+priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("lune-blood ${VERSION} — High-performance Luau runtime written in Blood (Luau ${LUAU_VERSION})\n\n")
+    b.push_str("USAGE:\n")
+    b.push_str("  lune-blood run [OPTIONS] <SCRIPT> [-- <ARGS>...]\n")
+    b.push_str("  lune-blood eval [OPTIONS] <CODE> [-- <ARGS>...]\n")
+    b.push_str("  lune-blood batch [OPTIONS] <SCRIPT1> <SCRIPT2>...\n")
+    b.push_str("  lune-blood list\n")
+    b.push_str("  lune-blood cache <stats|clear>\n")
+    b.push_str("  lune-blood --version | -V\n")
+    b.push_str("  lune-blood --help | -h\n\n")
+    b.push_str("OPTIONS:\n")
+    b.push_str("  --no-jit         Disable Luau native codegen (ARM64/x86-64 JIT)\n")
+    b.push_str("  --no-cache       Bypass persistent BLAKE3 bytecode disk cache\n")
+    b.push_str("  -j, --jobs N     Worker concurrency for `batch` (default: adaptive CPU cores)\n\n")
+    b.push_str("ENVIRONMENT:\n")
+    b.push_str("  LUNE_BLOOD_JIT=0          Disable native codegen\n")
+    b.push_str("  LUNE_BLOOD_NO_CACHE=1     Disable bytecode disk cache\n")
+    b.push_str("  LUNE_BLOOD_CACHE_DIR=DIR  Override bytecode cache directory\n")
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+priv fn pack_args(args: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    for a in args {
+        out.push_u32_le(a.len().to_u32())
+        out.push_str(a)
+    }
+    out.into_vec()
+}
+
+priv fn jit_enabled(cli_no_jit: bool) -> bool needs { std.sys.Env } {
+    if cli_no_jit { return false }
+    match std.sys.Env.var("LUNE_BLOOD_JIT") {
+        .Some(v) => !(v == "0" || v == "false" || v == "FALSE"),
+        .None => true,
+    }
+}
+
+priv fn compile_or_cached_in(src: [u8], use_cache: bool, cdir: str) -> (Vec<u8>, bool)
+    needs { std.sys.Fs, std.sys.Process, LuauBridge }
+{
+    let opt: u8 = 2u8
+    let dbg: u8 = 1u8
+    if use_cache {
+        match cache_get_in(cdir, opt, dbg, src) {
+            .Some(bc) => { return (move bc, true) }
+            .None => {}
+        }
+    }
+    let h = LuauBridge.buf_create()
+    let rc = LuauBridge.compile_source(src, 2i32, 1i32, 0i32, h)
+    let len = LuauBridge.buf_len(h)
+    let out = std.bytes.Bytes.zeroed(len)
+    if len > 0u64 {
+        let _ = LuauBridge.buf_copy(h, mut out.slice_mut(0u64, len))
+    }
+    LuauBridge.buf_destroy(h)
+    let bc_vec = out.into_vec()
+    if use_cache && rc == 0i32 && bc_vec.len() > 0u64 && bc_vec[0] != 0u8 {
+        cache_put_in(cdir, opt, dbg, src, bc_vec)
+    }
+    (move bc_vec, rc == 0i32)
+}
+
+pub fn run_file_path_in(
+    script_arg: str,
+    script_args: [str],
+    enable_jit: bool,
+    use_cache: bool,
+    cdir: str
+) -> i32
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, LuauBridge }
+{
+    let resolved = try {
+        resolve_entry_script(script_arg)?
+    } catch {
+        std.NotFound => {
+            std.sys.Stdio.eprintln("[ERROR] Failed to resolve script at path: ${script_arg}")
+            return 1i32
+        }
+    }
+    let src = try {
+        std.sys.Fs.read(resolved)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("[ERROR] Failed to read script: ${resolved}")
+            return 1i32
+        }
+    }
+    let (bc, _ok) = compile_or_cached_in(src, use_cache, cdir)
+    let packed = pack_args(script_args)
+    let flags: u32 = 4u32
+    if enable_jit { flags = flags | 1u32 }
+    if use_cache { flags = flags | 2u32 }
+    let chunk = "@${resolved}"
+    LuauBridge.run_script(chunk, resolved, bc, packed, flags)
+}
+
+pub fn run_file_path(
+    script_arg: str,
+    script_args: [str],
+    enable_jit: bool,
+    use_cache: bool
+) -> i32
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, LuauBridge }
+{
+    let cdir = cache_dir()
+    run_file_path_in(script_arg, script_args, enable_jit, use_cache, cdir)
+}
+
+priv fn run_eval_code(
+    code: str,
+    script_args: [str],
+    enable_jit: bool,
+    use_cache: bool
+) -> i32
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, LuauBridge }
+{
+    let cdir = cache_dir()
+    let (bc, _ok) = compile_or_cached_in(code, use_cache, cdir)
+    let packed = pack_args(script_args)
+    let flags: u32 = 4u32
+    if enable_jit { flags = flags | 1u32 }
+    if use_cache { flags = flags | 2u32 }
+    LuauBridge.run_script("=eval", "", bc, packed, flags)
+}
+
+priv fn cmd_list() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let cwd = proc_cwd()
+    let found = Vec.new<str>()
+    let dirs = [".lune", "lune"]
+    for d in dirs {
+        let full = std.path.join(cwd, d)
+        if fs_is_dir(full) {
+            try {
+                let entries = fs_read_dir(full)?
+                for name in entries {
+                    if name.ends_with(".luau") || name.ends_with(".lua") {
+                        found.push("${d}/${name}")
+                    }
+                }
+            } catch {
+                std.sys.IoError { .. } => {}
+            }
+        }
+    }
+    if found.is_empty() {
+        std.sys.Stdio.write_out("No scripts found in .lune/ or lune/.\n")?
+    } else {
+        for item in found {
+            std.sys.Stdio.write_out("  ${item}\n")?
+        }
+    }
+}
+
+priv fn cmd_batch(
+    scripts: [str],
+    enable_jit: bool,
+    use_cache: bool,
+    jobs: u64
+) -> i32
+    needs { std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    if scripts.is_empty() {
+        std.sys.Stdio.eprintln("[ERROR] batch requires at least one script path")
+        return 1i32
+    }
+    let self_bin = std.sys.Process.self_path()?
+    let cmds = Vec.with_capacity<std.sys.Command>(scripts.len())
+    for sp in scripts {
+        let c = std.sys.command(self_bin.clone())
+        c.args.push("run")
+        if !enable_jit { c.args.push("--no-jit") }
+        if !use_cache { c.args.push("--no-cache") }
+        c.args.push(sp.clone())
+        cmds.push(move c)
+    }
+    let width = if jobs > 0u64 { jobs } else { 8u64 }
+    let start_ns = std.perf.now_ns()
+    let outputs = std.sys.run_batch(cmds, width)?
+    let elapsed_ms = (std.perf.now_ns() - start_ns) / 1_000_000u64
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < outputs.len() {
+        let code: i64 = match outputs[i].status {
+            std.sys.Exit.Code { code } => code.to_i64(),
+            std.sys.Exit.Signal { number } => 128i64 + number.to_i64(),
+            std.sys.Exit.Unknown => 1i64,
+        }
+        if code == 0i64 {
+            passed = passed + 1u64
+        } else {
+            failed = failed + 1u64
+            std.sys.Stdio.eprintln("FAIL: ${scripts[i]} (exit ${code})")
+            if !outputs[i].stderr.is_empty() {
+                std.sys.Stdio.eprintln(outputs[i].stderr)
+            }
+        }
+        i = i + 1u64
+    }
+    std.sys.Stdio.write_out("batch: ${passed}/${outputs.len()} passed (${failed} failed) in ${elapsed_ms} ms (width=${width})\n")?
+    if failed > 0u64 { 1i32 } else { 0i32 }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        provide { LuauBridge } {
+            let argv = std.os.args()
+            if argv.is_empty() {
+                print_help()?
+                return
+            }
+            let cmd = argv[0]
+            if cmd == "--version" || cmd == "-V" {
+                let jit_s = if LuauBridge.codegen_supported() != 0i32 { "jit" } else { "vm" }
+                std.sys.Stdio.write_out("lune-blood ${VERSION} (Luau ${LUAU_VERSION}, ${jit_s})\n")?
+                return
+            }
+            if cmd == "--help" || cmd == "-h" || cmd == "help" {
+                print_help()?
+                return
+            }
+            if cmd == "list" {
+                cmd_list()?
+                return
+            }
+            if cmd == "cache" {
+                let sub = if argv.len() > 1u64 { argv[1] } else { "stats" }
+                if sub == "clear" {
+                    let removed = cache_clear()
+                    std.sys.Stdio.write_out("Cleared ${removed} cached bytecode entries.\n")?
+                } else {
+                    let st = cache_stats()
+                    std.sys.Stdio.write_out("cache dir: ${st.dir}\nentries:   ${st.entries}\nbytes:     ${st.bytes}\n")?
+                }
+                return
+            }
+
+            let no_jit = false
+            let no_cache = false
+
+            if cmd == "run" {
+                let i: u64 = 1u64
+                let script_opt: Option<str> = .None
+                let script_args = Vec.new<str>()
+                while i < argv.len() {
+                    let a = argv[i]
+                    if script_opt.is_none() {
+                        if a == "--no-jit" {
+                            no_jit = true
+                        } else if a == "--no-cache" {
+                            no_cache = true
+                        } else if a == "--" {
+                            // Next arg is script
+                            if i + 1u64 < argv.len() {
+                                i = i + 1u64
+                                script_opt = .Some(argv[i].clone())
+                            }
+                        } else {
+                            script_opt = .Some(a.clone())
+                        }
+                    } else {
+                        if a == "--" && script_args.is_empty() {
+                            // Skip leading `--` separator before script arguments
+                        } else {
+                            script_args.push(a.clone())
+                        }
+                    }
+                    i = i + 1u64
+                }
+                match script_opt {
+                    .Some(script_path) => {
+                        let rc = run_file_path(
+                            script_path,
+                            script_args,
+                            jit_enabled(no_jit),
+                            !no_cache && cache_enabled()
+                        )
+                        if rc != 0i32 {
+                            std.sys.Process.exit(std.num.clamp(rc.to_i64(), 1i64, 255i64).to_u8())
+                        }
+                    }
+                    .None => {
+                        std.sys.Stdio.eprintln("[ERROR] Missing script path. Usage: lune-blood run <script> [args...]")
+                        std.sys.Process.exit(1u8)
+                    }
+                }
+                return
+            }
+
+            if cmd == "eval" {
+                let i: u64 = 1u64
+                let code_opt: Option<str> = .None
+                let script_args = Vec.new<str>()
+                while i < argv.len() {
+                    let a = argv[i]
+                    if code_opt.is_none() {
+                        if a == "--no-jit" {
+                            no_jit = true
+                        } else if a == "--no-cache" {
+                            no_cache = true
+                        } else {
+                            code_opt = .Some(a.clone())
+                        }
+                    } else {
+                        if a != "--" || !script_args.is_empty() {
+                            script_args.push(a.clone())
+                        }
+                    }
+                    i = i + 1u64
+                }
+                match code_opt {
+                    .Some(code) => {
+                        let rc = run_eval_code(
+                            code,
+                            script_args,
+                            jit_enabled(no_jit),
+                            !no_cache && cache_enabled()
+                        )
+                        if rc != 0i32 {
+                            std.sys.Process.exit(std.num.clamp(rc.to_i64(), 1i64, 255i64).to_u8())
+                        }
+                    }
+                    .None => {
+                        std.sys.Stdio.eprintln("[ERROR] Missing code. Usage: lune-blood eval <code>")
+                        std.sys.Process.exit(1u8)
+                    }
+                }
+                return
+            }
+
+            if cmd == "batch" {
+                let scripts = Vec.new<str>()
+                let jobs: u64 = 0u64
+                let i: u64 = 1u64
+                while i < argv.len() {
+                    let a = argv[i]
+                    if a == "--no-jit" {
+                        no_jit = true
+                    } else if a == "--no-cache" {
+                        no_cache = true
+                    } else if a == "-j" || a == "--jobs" {
+                        if i + 1u64 < argv.len() {
+                            i = i + 1u64
+                            jobs = try { std.num.parse_u64(argv[i])? } catch {
+                                std.Malformed { .. } => 0u64
+                                std.Overflow => 0u64
+                            }
+                        }
+                    } else {
+                        scripts.push(a.clone())
+                    }
+                    i = i + 1u64
+                }
+                let default_jobs = provide { std.tasks.PoolTasks } {
+                    std.tasks.Tasks.width()
+                }
+                let effective_jobs = if jobs > 0u64 { jobs } else { default_jobs }
+                let rc = cmd_batch(scripts, jit_enabled(no_jit), !no_cache && cache_enabled(), effective_jobs)?
+                if rc != 0i32 {
+                    std.sys.Process.exit(1u8)
+                }
+                return
+            }
+
+            // Fallback: treat `lune-blood <script> [args...]` as shorthand for `run`
+            let script_args = Vec.new<str>()
+            let i: u64 = 1u64
+            while i < argv.len() {
+                script_args.push(argv[i].clone())
+                i = i + 1u64
+            }
+            let rc = run_file_path(cmd, script_args, jit_enabled(false), cache_enabled())
+            if rc != 0i32 {
+                std.sys.Process.exit(std.num.clamp(rc.to_i64(), 1i64, 255i64).to_u8())
+            }
+        }
+    }
+}

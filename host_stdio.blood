@@ -1,0 +1,22 @@
+namespace lune_blood
+
+// Native Blood @lune/stdio implementation backed by std.sys.Stdio.
+
+pub fn stdio_write(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(bytes)?
+}
+
+pub fn stdio_ewrite(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes(bytes)?
+}
+
+pub fn stdio_prompt_line(message: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if !message.is_empty() {
+        std.sys.Stdio.write_out(message)?
+        std.sys.Stdio.write_out(" ")?
+    }
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    let _ = std.sys.Stdio.read_in(mut buf)?
+    let line = buf.to_str()?
+    line.trim()
+}

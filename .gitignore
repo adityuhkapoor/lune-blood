@@ -1,0 +1,8 @@
+.blood/
+build/
+third_party/
+*.o
+*.a
+*.dylib
+*.so
+.DS_Store

@@ -1,0 +1,23 @@
+Package {
+    name: "lune_blood"
+    version: "0.1.0"
+    entry: "lune_blood.main"
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["lb_*"]
+        common: Link {
+            lib_dirs: ["build/lib"]
+            libs: ["luau_bridge"]
+        }
+        macos: Link {
+            libs: ["c++"]
+        }
+        linux: Link {
+            libs: ["stdc++", "m"]
+            ld_flags: ["-pthread"]
+        }
+    }
+}

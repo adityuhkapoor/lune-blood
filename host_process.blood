@@ -1,0 +1,222 @@
+namespace lune_blood
+
+// Native Blood @lune/process implementation backed by std.sys.Process, std.sys.Env, std.sys.Fs.
+
+pub fn proc_cwd() -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        std.sys.IoError { .. } => ".",
+    }
+}
+
+pub fn proc_os_info_json() -> str {
+    let os_name = if std.os.macos() {
+        "macos"
+    } else if std.os.linux() {
+        "linux"
+    } else if std.os.windows() {
+        "windows"
+    } else {
+        "unix"
+    }
+    let arch_name = if std.os.macos() {
+        "aarch64"
+    } else {
+        "x86_64"
+    }
+    "{\"os\":\"${os_name}\",\"arch\":\"${arch_name}\",\"endianness\":\"little\"}"
+}
+
+pub fn proc_env_all_packed() -> Vec<u8> needs { std.sys.Env } {
+    let pairs = std.sys.Env.vars()
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    for pair in pairs {
+        let (k, v) = pair
+        out.push_u32_le(k.len().to_u32())
+        out.push_str(k)
+        out.push_u32_le(v.len().to_u32())
+        out.push_str(v)
+    }
+    out.into_vec()
+}
+
+pub fn proc_env_get(key: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(key)
+}
+
+priv fn json_escape_into(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(std.enc.hex_digit_lower((c >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_lower((c & 15u8).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1u64
+    }
+    out.push_byte('"')
+}
+
+// Execute a child process specified by a JSON payload:
+// { "program": "...", "args": [...], "cwd": "...", "shell": "...", "stdin": "...", "env": {"K":"V"} }
+pub fn proc_exec_json(req_json: str) -> str
+    needs { std.sys.Process, std.sys.Env }
+    fails { std.json.Bad, std.sys.IoError, std.NotFound }
+{
+    let root = std.json.Value.parse(req_json)?
+    let program = root.get("program")?.as_str() ?? ""
+    let args = Vec.new<str>()
+    try {
+        let arr = root.get("args")?
+        let n = arr.len()
+        let i: u64 = 0u64
+        while i < n {
+            match arr.at(i)?.as_str() {
+                .Some(a) => args.push(move a),
+                .None => {}
+            }
+            i = i + 1u64
+        }
+    } catch {
+        std.NotFound => {}
+    }
+
+    let shell_str: str = try {
+        root.get("shell")?.as_str() ?? ""
+    } catch {
+        std.NotFound => "",
+    }
+
+    let cwd_str: str = try {
+        root.get("cwd")?.as_str() ?? ""
+    } catch {
+        std.NotFound => "",
+    }
+
+    let stdin_opt: Option<str> = try {
+        root.get("stdin")?.as_str()
+    } catch {
+        std.NotFound => .None,
+    }
+
+    let cmd = if !shell_str.is_empty() {
+        let shell_bin = if shell_str == "true" {
+            if std.os.windows() { "cmd" } else { "/bin/sh" }
+        } else {
+            shell_str
+        }
+        let c = std.sys.command(shell_bin)
+        let full_cmd = std.bytes.Bytes.new()
+        full_cmd.push_str(program)
+        for a in args {
+            full_cmd.push_byte(' ')
+            full_cmd.push_str(a)
+        }
+        let cmd_str = try { full_cmd.to_str()? } catch { std.Malformed { .. } => program }
+        if std.os.windows() {
+            c.args.push("/C")
+        } else {
+            c.args.push("-c")
+        }
+        c.args.push(move cmd_str)
+        c
+    } else {
+        let c = std.sys.command(program)
+        for a in move args {
+            c.args.push(move a)
+        }
+        c
+    }
+
+    if !cwd_str.is_empty() {
+        cmd.cwd = cwd_str
+    }
+
+    // Optional env overrides merged with current environment
+    try {
+        let env_obj = root.get("env")?
+        if env_obj.is_object() {
+            let merged = Map.new<str, str>()
+            let cur = std.sys.Env.vars()
+            for pair in move cur {
+                let (k, v) = pair
+                merged.insert(move k, move v)
+            }
+            match env_obj {
+                std.json.Value.Object { keys, values } => {
+                    let i: u64 = 0u64
+                    while i < keys.len() {
+                        match values[i].as_str() {
+                            .Some(val) => {
+                                let k = keys[i].clone()
+                                merged.insert(move k, move val)
+                            }
+                            .None => {}
+                        }
+                        i = i + 1u64
+                    }
+                }
+                _ => {}
+            }
+            let env_vec = Vec.with_capacity<str>(merged.len())
+            merged.for_each(|k, v| {
+                env_vec.push("${k}=${v}")
+            })
+            cmd.env = .Some(move env_vec)
+        }
+    } catch {
+        std.NotFound => {}
+    }
+
+    let output = match stdin_opt {
+        .Some(stdin_data) => {
+            let child = std.sys.spawn_stdin(cmd)?
+            if !stdin_data.is_empty() {
+                try {
+                    child.write_all(stdin_data)?
+                } catch {
+                    std.sys.IoError { .. } => {}
+                }
+            }
+            child.close_stdin()
+            child.close()?
+        }
+        .None => std.sys.Process.run_status(cmd)?,
+    }
+
+    let code: i64 = match output.status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => 128i64 + number.to_i64(),
+        std.sys.Exit.Unknown => -1i64,
+    }
+    let ok = code == 0i64
+    let ok_s = if ok { "true" } else { "false" }
+
+    let out = std.bytes.Bytes.with_capacity(output.stdout.len() + output.stderr.len() + 64u64)
+    out.push_str("{\"ok\":${ok_s},\"code\":${code},\"stdout\":")
+    json_escape_into(mut out, output.stdout)
+    out.push_str(",\"stderr\":")
+    json_escape_into(mut out, output.stderr)
+    out.push_byte('}')
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{\"ok\":false,\"code\":-1,\"stdout\":\"\",\"stderr\":\"invalid utf8\"}"
+    }
+}
