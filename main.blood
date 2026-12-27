@@ -210,7 +210,17 @@ priv fn extract_require_strings(src: str) -> Vec<str> {
     out
 }
 
-pub fn source_needs_upstream_reason(src: str) -> Option<str> {
+priv fn native_roblox_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("LUNE_BLOOD_NATIVE_ROBLOX") {
+        .Some(v) => v == "1" || v == "true" || v == "TRUE"
+        .None => false
+    }
+}
+
+pub fn source_needs_upstream_reason(src: str, allow_native_roblox: bool) -> Option<str> {
+    if !allow_native_roblox && src.contains("@lune/roblox") {
+        return .Some("@lune/roblox delegated to upstream lune until full property parity")
+    }
     if src.contains("process.create")
         || src.contains("process[\"create\"]")
         || src.contains("process['create']")
@@ -254,12 +264,13 @@ pub fn source_needs_upstream_reason(src: str) -> Option<str> {
 priv fn scan_graph_needs_upstream(
     entry_path: str,
     entry_src: str,
+    allow_native_roblox: bool,
     mut visited: Set<str>,
     depth: u64
 ) -> Option<str>
     needs { std.sys.Fs }
 {
-    if source_needs_upstream_reason(entry_src) is .Some(reason) {
+    if source_needs_upstream_reason(entry_src, allow_native_roblox) is .Some(reason) {
         return .Some(reason)
     }
     if depth >= 16u64 {
@@ -283,7 +294,7 @@ priv fn scan_graph_needs_upstream(
                 std.Malformed { .. } => .None
             }
             if sub_src_opt is .Some(sub_src) {
-                if scan_graph_needs_upstream(target, sub_src, mut visited, depth + 1u64) is .Some(reason) {
+                if scan_graph_needs_upstream(target, sub_src, allow_native_roblox, mut visited, depth + 1u64) is .Some(reason) {
                     return .Some(reason)
                 }
             }
@@ -293,7 +304,7 @@ priv fn scan_graph_needs_upstream(
 }
 
 priv fn prescan_file_needs_upstream(script_arg: str) -> Option<str>
-    needs { std.sys.Fs }
+    needs { std.sys.Fs, std.sys.Env }
 {
     let resolved = try {
         resolve_entry_script(script_arg)?
@@ -308,7 +319,7 @@ priv fn prescan_file_needs_upstream(script_arg: str) -> Option<str>
     }
     let visited = Set.new<str>()
     let _ = visited.insert(resolved.clone())
-    scan_graph_needs_upstream(resolved, src, mut visited, 0u64)
+    scan_graph_needs_upstream(resolved, src, native_roblox_enabled(), mut visited, 0u64)
 }
 
 pub fn run_file_path_in(
@@ -581,7 +592,7 @@ pub fn main() fails { std.sys.IoError } {
                 }
                 match code_opt {
                     .Some(code) => {
-                        if source_needs_upstream_reason(code) is .Some(reason) {
+                        if source_needs_upstream_reason(code, native_roblox_enabled()) is .Some(reason) {
                             exec_fallback(argv, reason)
                             return
                         }
