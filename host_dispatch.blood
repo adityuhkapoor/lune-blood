@@ -95,6 +95,7 @@ priv fn dispatch_inner(op: u32, req: [u8], out_handle: u64) -> i32
         let doff = 4u64 + plen
         if doff > req.len() { return set_err(out_handle, "truncated writeFile request") }
         let p = slice_to_str(req[4..doff])
+        LuauBridge.mark_side_effect()
         try {
             fs_write_file(p, req[doff..req.len()])?
             return 0i32
@@ -119,6 +120,7 @@ priv fn dispatch_inner(op: u32, req: [u8], out_handle: u64) -> i32
     }
     if op == 23u32 {
         let p = slice_to_str(req)
+        LuauBridge.mark_side_effect()
         try {
             fs_write_dir(p)?
             return 0i32
@@ -128,6 +130,7 @@ priv fn dispatch_inner(op: u32, req: [u8], out_handle: u64) -> i32
     }
     if op == 24u32 {
         let p = slice_to_str(req)
+        LuauBridge.mark_side_effect()
         try {
             fs_remove_file(p)?
             return 0i32
@@ -137,6 +140,7 @@ priv fn dispatch_inner(op: u32, req: [u8], out_handle: u64) -> i32
     }
     if op == 25u32 {
         let p = slice_to_str(req)
+        LuauBridge.mark_side_effect()
         try {
             fs_remove_dir(p)?
             return 0i32
@@ -166,6 +170,7 @@ priv fn dispatch_inner(op: u32, req: [u8], out_handle: u64) -> i32
         let from_p = slice_to_str(req[4..to_len_off])
         let to_p = slice_to_str(req[to_off..ov_off])
         let overwrite = req[ov_off] != 0u8
+        LuauBridge.mark_side_effect()
         try {
             if op == 28u32 {
                 fs_copy(from_p, to_p, overwrite)?
@@ -206,6 +211,7 @@ priv fn dispatch_inner(op: u32, req: [u8], out_handle: u64) -> i32
     }
     if op == 44u32 {
         let req_s = slice_to_str(req)
+        LuauBridge.mark_side_effect()
         try {
             let resp = proc_exec_json(req_s)?
             LuauBridge.outbuf_set(out_handle, resp)
@@ -348,6 +354,7 @@ priv fn dispatch_inner(op: u32, req: [u8], out_handle: u64) -> i32
     }
     if op == 82u32 {
         let msg = slice_to_str(req)
+        LuauBridge.mark_side_effect()
         try {
             let ans = stdio_prompt_line(msg)?
             LuauBridge.outbuf_set(out_handle, ans)
@@ -501,6 +508,17 @@ priv fn dispatch_inner(op: u32, req: [u8], out_handle: u64) -> i32
     // --- @lune/net (110..119) ---
     if op == 110u32 {
         let req_s = slice_to_str(req)
+        // Mark side effect for any non-GET HTTP request before sending over the wire.
+        let is_get = try {
+            let root = std.json.decode<std.json.Value>(req_s)?
+            let m = try { root.get("method")?.as_str() ?? "GET" } catch { std.NotFound => "GET" }
+            m == "GET" || m == "get"
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if !is_get {
+            LuauBridge.mark_side_effect()
+        }
         try {
             LuauBridge.outbuf_set(out_handle, net_request_json(req_s)?)
             return 0i32

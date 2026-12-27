@@ -23,4 +23,6 @@ extern service LuauBridge {
     fn buf_len(handle: u64) -> u64 = "lb_buf_len"
     fn buf_copy(handle: u64, mut dst: [u8]) -> u64 = "lb_buf_copy"
     fn execv(bin_path: [u8], argv_packed: [u8]) -> i32 = "lb_execv"
+    fn mark_side_effect() = "lb_mark_side_effect"
+    fn had_side_effect() -> i32 = "lb_had_side_effect"
 }

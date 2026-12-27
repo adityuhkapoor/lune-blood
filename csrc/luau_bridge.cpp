@@ -84,13 +84,24 @@ struct RuntimeCtx {
     bool cache_enabled = true;
     bool exited = false;
     bool fallback = false;
+    bool had_side_effect = false;
+    bool fallback_blocked = false;
     int32_t exit_code = 0;
+    std::string fallback_reason;
     std::string script_path;
     std::vector<std::string> script_args;
     std::unordered_map<std::string, int> module_cache;
     std::unordered_map<std::string, int> builtin_cache;
     std::vector<ScheduledTask> deferred;
     std::vector<ScheduledTask> timers;
+};
+
+static thread_local RuntimeCtx* tl_active_ctx = nullptr;
+
+struct ActiveCtxGuard {
+    RuntimeCtx* prev;
+    explicit ActiveCtxGuard(RuntimeCtx* cur) : prev(tl_active_ctx) { tl_active_ctx = cur; }
+    ~ActiveCtxGuard() { tl_active_ctx = prev; }
 };
 
 static RuntimeCtx* get_ctx(lua_State* L) {
@@ -102,7 +113,18 @@ static RuntimeCtx* get_ctx(lua_State* L) {
 
 static int l_trigger_fallback(lua_State* L) {
     auto* ctx = get_ctx(L);
+    const char* api = lua_isstring(L, 1) ? lua_tostring(L, 1) : "unimplemented API";
     if (ctx) {
+        ctx->fallback_reason = api;
+        if (ctx->had_side_effect) {
+            ctx->fallback_blocked = true;
+            luaL_error(
+                L,
+                "lune-blood: refusing mid-script fallback to upstream lune for '%s' after side effects already occurred (re-running from line 1 would duplicate mutations). Set LUNE_BLOOD_PASSTHROUGH=1 to run directly on upstream lune.",
+                api
+            );
+            return 0;
+        }
         ctx->fallback = true;
     }
     lua_pushstring(L, kFallbackSentinel);
@@ -1977,6 +1999,7 @@ int32_t lb_run_script(
     luaL_openlibs(L);
 
     RuntimeCtx ctx;
+    ActiveCtxGuard ctx_guard(&ctx);
     ctx.main_L = L;
     ctx.jit_enabled = (flags & 1u) != 0;
     ctx.cache_enabled = (flags & 2u) != 0;
@@ -2066,14 +2089,33 @@ int32_t lb_run_script(
         rc = 1;
     }
 
-    if (ctx.fallback) {
+    if (ctx.fallback && !ctx.had_side_effect) {
         rc = LB_RC_FALLBACK;
+    } else if (ctx.fallback_blocked || (ctx.fallback && ctx.had_side_effect)) {
+        if (!ctx.fallback_blocked) {
+            fprintf(
+                stderr,
+                "[ERROR] lune-blood: refusing fallback to upstream lune for '%s' after side effects already occurred.\n",
+                ctx.fallback_reason.c_str()
+            );
+        }
+        rc = LB_RC_FALLBACK_BLOCKED;
     } else if (ctx.exited) {
         rc = ctx.exit_code;
     }
 
     lua_close(L);
     return rc;
+}
+
+void lb_mark_side_effect(void) {
+    if (tl_active_ctx) {
+        tl_active_ctx->had_side_effect = true;
+    }
+}
+
+int32_t lb_had_side_effect(void) {
+    return (tl_active_ctx && tl_active_ctx->had_side_effect) ? 1 : 0;
 }
 
 int32_t lb_execv(

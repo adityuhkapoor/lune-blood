@@ -49,9 +49,11 @@ if [ ! -x "$BIN_SRC" ]; then
 fi
 
 mkdir -p "$INSTALL_DIR"
-cp "$BIN_SRC" "$INSTALL_DIR/lune-blood"
-chmod 755 "$INSTALL_DIR/lune-blood"
-echo "Installed lune-blood to $INSTALL_DIR/lune-blood"
+TMP_BIN="$INSTALL_DIR/.lune-blood.tmp.$$"
+cp "$BIN_SRC" "$TMP_BIN"
+chmod 755 "$TMP_BIN"
+mv -f "$TMP_BIN" "$INSTALL_DIR/lune-blood"
+echo "Installed lune-blood atomically to $INSTALL_DIR/lune-blood"
 "$INSTALL_DIR/lune-blood" --version
 
 if [ "$REPLACE_SHIMS" = "1" ]; then
