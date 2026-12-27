@@ -25,4 +25,5 @@ extern service LuauBridge {
     fn execv(bin_path: [u8], argv_packed: [u8]) -> i32 = "lb_execv"
     fn mark_side_effect() = "lb_mark_side_effect"
     fn had_side_effect() -> i32 = "lb_had_side_effect"
+    fn flush_stdio() = "lb_flush_stdio"
 }

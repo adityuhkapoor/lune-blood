@@ -62,6 +62,7 @@ int32_t lb_run_script(
 // or stdin read). Thread-local to support concurrent `batch` workers.
 void lb_mark_side_effect(void);
 int32_t lb_had_side_effect(void);
+void lb_flush_stdio(void);
 
 // Replace current process with `bin_path` and packed argv ([len:u32, bytes]...).
 // Only returns (non-zero) if execv fails.

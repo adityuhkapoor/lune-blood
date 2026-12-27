@@ -2104,8 +2104,15 @@ int32_t lb_run_script(
         rc = ctx.exit_code;
     }
 
+    fflush(stdout);
+    fflush(stderr);
     lua_close(L);
     return rc;
+}
+
+void lb_flush_stdio(void) {
+    fflush(stdout);
+    fflush(stderr);
 }
 
 void lb_mark_side_effect(void) {
@@ -2142,6 +2149,8 @@ int32_t lb_execv(
         cargv.push_back(const_cast<char*>(a.c_str()));
     }
     cargv.push_back(nullptr);
+    fflush(stdout);
+    fflush(stderr);
     execv(bin.c_str(), cargv.data());
     return 127;
 }
