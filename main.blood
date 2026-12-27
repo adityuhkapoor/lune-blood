@@ -82,19 +82,25 @@ pub fn find_real_lune() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.
     .None
 }
 
+priv fn exit_flushed(code: u8) needs { std.sys.Process, LuauBridge } {
+    LuauBridge.flush_stdio()
+    std.sys.Process.exit(code)
+}
+
 priv fn exec_fallback(argv: [str], reason: str)
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, LuauBridge }
 {
+    LuauBridge.flush_stdio()
     match find_real_lune() {
         .Some(real_bin) => {
             let packed = pack_args(argv)
             let _ = LuauBridge.execv(real_bin, packed)
             std.sys.Stdio.eprintln("[ERROR] Failed to exec upstream lune at ${real_bin}")
-            std.sys.Process.exit(127u8)
+            exit_flushed(127u8)
         }
         .None => {
             std.sys.Stdio.eprintln("[ERROR] ${reason}; set LUNE_BLOOD_REAL_BIN to enable transparent fallback to upstream lune")
-            std.sys.Process.exit(1u8)
+            exit_flushed(1u8)
         }
     }
 }
@@ -555,15 +561,15 @@ pub fn main() fails { std.sys.IoError } {
                             return
                         }
                         if rc == RC_FALLBACK_BLOCKED {
-                            std.sys.Process.exit(2u8)
+                            exit_flushed(2u8)
                         }
                         if rc != 0i32 {
-                            std.sys.Process.exit(std.num.clamp(rc.to_i64(), 1i64, 255i64).to_u8())
+                            exit_flushed(std.num.clamp(rc.to_i64(), 1i64, 255i64).to_u8())
                         }
                     }
                     .None => {
                         std.sys.Stdio.eprintln("[ERROR] Missing script path. Usage: lune-blood run <script> [args...]")
-                        std.sys.Process.exit(1u8)
+                        exit_flushed(1u8)
                     }
                 }
                 return
@@ -607,15 +613,15 @@ pub fn main() fails { std.sys.IoError } {
                             return
                         }
                         if rc == RC_FALLBACK_BLOCKED {
-                            std.sys.Process.exit(2u8)
+                            exit_flushed(2u8)
                         }
                         if rc != 0i32 {
-                            std.sys.Process.exit(std.num.clamp(rc.to_i64(), 1i64, 255i64).to_u8())
+                            exit_flushed(std.num.clamp(rc.to_i64(), 1i64, 255i64).to_u8())
                         }
                     }
                     .None => {
                         std.sys.Stdio.eprintln("[ERROR] Missing code. Usage: lune-blood eval <code>")
-                        std.sys.Process.exit(1u8)
+                        exit_flushed(1u8)
                     }
                 }
                 return
@@ -650,7 +656,7 @@ pub fn main() fails { std.sys.IoError } {
                 let effective_jobs = if jobs > 0u64 { jobs } else { default_jobs }
                 let rc = cmd_batch(scripts, jit_enabled(no_jit), !no_cache && cache_enabled(), effective_jobs)?
                 if rc != 0i32 {
-                    std.sys.Process.exit(1u8)
+                    exit_flushed(1u8)
                 }
                 return
             }
@@ -672,10 +678,10 @@ pub fn main() fails { std.sys.IoError } {
                 return
             }
             if rc == RC_FALLBACK_BLOCKED {
-                std.sys.Process.exit(2u8)
+                exit_flushed(2u8)
             }
             if rc != 0i32 {
-                std.sys.Process.exit(std.num.clamp(rc.to_i64(), 1i64, 255i64).to_u8())
+                exit_flushed(std.num.clamp(rc.to_i64(), 1i64, 255i64).to_u8())
             }
         }
     }
