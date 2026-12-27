@@ -143,8 +143,9 @@ lune-blood cache clear
 # Run Blood unit tests
 blood test
 
-# Run Luau integration test suite (59 assertions covering all @lune/* modules + require)
-./build/lune-blood run tests/luau/test_all.luau
+# Exercise the native modules and require resolution. The suite imports
+# @lune/roblox, which otherwise routes the whole script to upstream Lune.
+LUNE_BLOOD_NATIVE_ROBLOX=1 ./build/lune-blood run tests/luau/test_all.luau
 
 # Run head-to-head benchmarks against stock lune
 ./scripts/bench.sh

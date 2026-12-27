@@ -190,7 +190,9 @@ priv fn extract_require_strings(src: str) -> Vec<str> {
     let n = src.len()
     let i: u64 = 0u64
     while i + 9u64 < n {
-        if src.byte(i) == 114u8 && src[i..i + 7u64] == "require" {
+        // The ASCII 'r' starts a valid UTF-8 slice. Its seventh byte may be
+        // inside another character, so compare the prefix of the whole tail.
+        if src.byte(i) == 114u8 && src[i..n].starts_with("require") {
             let j = i + 7u64
             while j < n && (src.byte(j) == 32u8 || src.byte(j) == 9u8) { j = j + 1u64 }
             if j < n && src.byte(j) == 40u8 {

@@ -73,3 +73,11 @@ test "net url encode decode" {
     let dec = net_url_decode(false, enc)?
     assert std.text.from_utf8_slice(dec)? == "hello world/a+b=c"
 }
+
+test "require scan tolerates multibyte characters inside keyword probes" {
+    // A seven-byte probe starting at 'r' would end inside each character.
+    assert source_needs_upstream_reason("print('render° only')", false) == .None
+    assert source_needs_upstream_reason("-- ready→ next\nrequire('./café')", false) == .None
+    let src = "local tip = 'run 🟢 now'\nrequire('@lune/missing')"
+    assert source_needs_upstream_reason(src, false) == .Some("builtin '@lune/missing' requires upstream lune")
+}
