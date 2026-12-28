@@ -774,6 +774,35 @@ roblox.Enum = setmetatable({}, {
 	end,
 })
 
+-- Serialized enums use assigned IDs, independent of the order in which
+-- names are accessed. Index the same objects in both directions.
+local materialById = {}
+do
+	local material = roblox.Enum.Material
+	local known = {
+		Plastic = 256, SmoothPlastic = 272, Neon = 288,
+		Wood = 512, WoodPlanks = 528, Marble = 784,
+		Basalt = 788, Slate = 800, CrackedLava = 804,
+		Concrete = 816, Limestone = 820, Granite = 832,
+		Pavement = 836, Brick = 848, Pebble = 864,
+		Cobblestone = 880, Rock = 896, Sandstone = 912,
+		CorrodedMetal = 1040, DiamondPlate = 1056, Foil = 1072,
+		Metal = 1088, Grass = 1280, LeafyGrass = 1284,
+		Sand = 1296, Fabric = 1312, Snow = 1328,
+		Mud = 1344, Ground = 1360, Asphalt = 1376,
+		Salt = 1392, Ice = 1536, Glacier = 1552,
+		Glass = 1568, ForceField = 1584, Air = 1792,
+		Water = 2048, Cardboard = 2304, Carpet = 2305,
+		CeramicTiles = 2306, ClayRoofTiles = 2307, RoofShingles = 2308,
+		Leather = 2309, Plaster = 2310, Rubber = 2311,
+	}
+	for name, id in pairs(known) do
+		local item = material[name]
+		item.Value = id
+		materialById[id] = item
+	end
+end
+
 -- ---------------------------------------------------------------------------
 -- Instance (full tree hierarchy, attributes, tags, Clone, FindFirstChild*, etc.)
 -- ---------------------------------------------------------------------------
@@ -926,6 +955,8 @@ end
 function InstanceMethods:Clone()
 	local copy = newInstance(rawget(self, "_className"))
 	rawset(copy, "_name", rawget(self, "_name"))
+	local wire = rawget(self, "_wireTypes")
+	if wire then rawset(copy, "_wireTypes", table.clone(wire)) end
 	for k, v in pairs(rawget(self, "_props")) do
 		rawget(copy, "_props")[k] = v
 	end
@@ -1049,7 +1080,13 @@ newInstance = function(className: string, parent: any?)
 	if isBasePartClass(className) then
 		props.CFrame = roblox.CFrame.identity
 		props.Position = newVector3(0, 0, 0)
-		props.Size = newVector3(4, 1, 2)
+		-- Mesh parts in a place can omit size altogether. Match the reflected
+		-- defaults so a save does not change their geometry.
+		if className == "TrussPart" or className == "CornerWedgePart" then
+			props.Size = newVector3(2, 2, 2)
+		else
+			props.Size = newVector3(4, 1.2, 2)
+		end
 		props.Orientation = newVector3(0, 0, 0)
 		props.Color = roblox.Color3.fromRGB(163, 162, 165)
 		props.BrickColor = roblox.BrickColor.new(194)
@@ -1252,6 +1289,7 @@ local function parseXmlItems(xml: string)
 end
 
 local _rbxlCtors = {
+	materialById = materialById,
 	newInstance = newInstance,
 	setParent = setParent,
 	newVector2 = newVector2,

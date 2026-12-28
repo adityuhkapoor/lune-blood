@@ -299,10 +299,10 @@ priv fn rw_str_from_bytes(b: [u8]) -> str {
 }
 
 priv fn rw_val_size(tag: u8, d: [u8], off: u64, n: u64) -> u64 fails { std.Malformed } {
-    if tag == VAL_NIL { return 0u64 }
+    if tag == VAL_NIL || tag == VAL_CONTENT_NONE { return 0u64 }
     if tag == VAL_BOOL || tag == VAL_FACES || tag == VAL_AXES { return 1u64 }
     if tag == VAL_COLOR3_U8 { return 3u64 }
-    if tag == VAL_I32 || tag == VAL_F32 || tag == VAL_BRICKCOLOR || tag == VAL_ENUM || tag == VAL_REF || tag == VAL_STR_ID {
+    if tag == VAL_I32 || tag == VAL_F32 || tag == VAL_BRICKCOLOR || tag == VAL_ENUM || tag == VAL_REF || tag == VAL_CONTENT_REF || tag == VAL_STR_ID {
         return 4u64
     }
     if tag == VAL_VEC3I16 { return 6u64 }
@@ -313,7 +313,7 @@ priv fn rw_val_size(tag: u8, d: [u8], off: u64, n: u64) -> u64 fails { std.Malfo
     if tag == VAL_UDIM2 || tag == VAL_RECT { return 16u64 }
     if tag == VAL_RAY { return 24u64 }
     if tag == VAL_CFRAME { return 48u64 }
-    if tag == VAL_STR_RAW {
+    if tag == VAL_STR_RAW || tag == VAL_CONTENT_URI {
         if off + 4u64 > n { fail std.Malformed { at: off } }
         let sl = rw_u32_le(d, off).to_u64()
         return 4u64 + sl
@@ -407,6 +407,7 @@ priv fn rw_choose_prop_type(entries: [u64], all_props: [RwEntry], prop_name: str
     for ei in entries {
         let t = all_props[ei].tag
         if t == VAL_NIL { continue }
+        if t == VAL_CONTENT_NONE || t == VAL_CONTENT_URI || t == VAL_CONTENT_REF { return 0x22u8 }
         if t == VAL_I32 { saw_i32 = true; continue }
         if t == VAL_I64 { saw_i64 = true; continue }
         if t == VAL_F32 { saw_f32 = true; continue }
@@ -901,6 +902,41 @@ pub fn rbxl_serialize_binary_with_mode(req: [u8], compress_mode: u8) -> Vec<u8> 
                     }
                     j = j + 1u64
                 }
+            } else if out_tid == 0x22u8 {
+                // Content has one discriminator per instance followed by two
+                // dense payload streams. Only object references are delta-coded.
+                let kinds = Vec.with_capacity<u32>(cnt)
+                let uris = Vec.new<u64>()
+                let refs = Vec.new<u32>()
+                let prev_ref: i32 = 0i32
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    let kind: i32 = 0i32
+                    if se >= 0i64 {
+                        let e = props[se.to_u64()]
+                        if e.tag == VAL_CONTENT_URI || e.tag == VAL_STR_RAW {
+                            kind = 1i32
+                            uris.push(e.val_off)
+                        } else if e.tag == VAL_CONTENT_REF || e.tag == VAL_REF {
+                            kind = 2i32
+                            let r = rw_i32_le(d, e.val_off)
+                            refs.push(rw_zigzag_u32(r - prev_ref))
+                            prev_ref = r
+                        }
+                    }
+                    kinds.push(rw_zigzag_u32(kind))
+                    j = j + 1u64
+                }
+                rw_push_interleaved_u32(mut pp, kinds)
+                pp.push_u32_le(uris.len().to_u32())
+                for o in uris {
+                    let len = rw_u32_le(d, o).to_u64()
+                    pp.push_bytes(d[o..(o + 4u64 + len)])
+                }
+                pp.push_u32_le(refs.len().to_u32())
+                rw_push_interleaved_u32(mut pp, refs)
+                pp.push_u32_le(0u32)
             } else if out_tid == 0x02u8 {
                 let j: u64 = 0u64
                 while j < cnt {

@@ -4325,6 +4325,9 @@ enum RbxbTag : uint8_t {
     RBXB_COLOR3_U8 = 26,
     RBXB_STR_ID = 27,
     RBXB_ENUM_ITEM = 28,
+    RBXB_CONTENT_NONE = 29,
+    RBXB_CONTENT_URI = 30,
+    RBXB_CONTENT_REF = 31,
 };
 
 bool rbxb_push_value(
@@ -4365,6 +4368,10 @@ bool rbxb_push_value(
             lua_pushnumber(L, rbxb_f64(data + off));
             off += 8;
             return true;
+        case RBXB_CONTENT_NONE:
+            lua_pushliteral(L, "");
+            return true;
+        case RBXB_CONTENT_URI:
         case RBXB_STR_RAW: {
             if (off + 4 > len) return false;
             uint32_t sl = rbxb_u32(data + off);
@@ -4468,6 +4475,7 @@ bool rbxb_push_value(
             off += 4;
             return true;
         }
+        case RBXB_CONTENT_REF:
         case RBXB_REF: {
             if (off + 4 > len) return false;
             int32_t tidx = rbxb_i32(data + off);
@@ -4609,6 +4617,13 @@ bool rbxb_push_value(
             uint32_t ename_id = rbxb_u32(data + off);
             uint32_t eval = rbxb_u32(data + off + 4);
             off += 8;
+            if (ename_id < strs.size() && strs[ename_id] == "Material" && eval <= 0x7fffffffu) {
+                lua_getfield(L, ctors_idx, "materialById");
+                lua_rawgeti(L, -1, static_cast<int>(eval));
+                lua_remove(L, -2);
+                if (!lua_isnil(L, -1)) return true;
+                lua_pop(L, 1);
+            }
             lua_getfield(L, ctors_idx, "Enum");
             if (ename_id < strs.size()) {
                 lua_getfield(L, -1, strs[ename_id].c_str());
@@ -4754,8 +4769,37 @@ int lb_rbxl_deserialize_lua(lua_State* L) {
         if (inst_i < inst_count && pname_id < strs.size()) {
             const std::string& pname = strs[pname_id];
             lua_rawgeti(L, inst_tbl_idx, static_cast<int>(inst_i + 1));
+            const int inst = lua_gettop(L);
+            if (tag == RBXB_ENUM && pname == "Material") {
+                const double id = lua_tonumber(L, inst - 1);
+                if (id <= 0x7fffffff) {
+                    lua_getfield(L, ctors_idx, "materialById");
+                    lua_rawgeti(L, -1, static_cast<int>(id));
+                    lua_remove(L, -2);
+                    if (lua_isnil(L, -1)) lua_pop(L, 1);
+                    else lua_replace(L, inst - 1);
+                }
+            }
+            // Luau maps several wire types to one value. Preserve provenance so
+            // whole floats, tokens and Content survive a deserialize/save cycle.
+            if (tag == RBXB_ENUM || tag == RBXB_F32 || tag == RBXB_F64 ||
+                tag == RBXB_CONTENT_NONE || tag == RBXB_CONTENT_URI || tag == RBXB_CONTENT_REF) {
+                lua_pushliteral(L, "_wireTypes");
+                lua_rawget(L, inst);
+                if (lua_isnil(L, -1)) {
+                    lua_pop(L, 1);
+                    lua_createtable(L, 0, 4);
+                    lua_pushliteral(L, "_wireTypes");
+                    lua_pushvalue(L, -2);
+                    lua_rawset(L, inst);
+                }
+                lua_pushlstring(L, pname.data(), pname.size());
+                lua_pushinteger(L, tag);
+                lua_rawset(L, -3);
+                lua_pop(L, 1);
+            }
             lua_pushliteral(L, "_props");
-            lua_rawget(L, -2);
+            lua_rawget(L, inst);
             lua_pushlstring(L, pname.data(), pname.size());
             lua_pushvalue(L, -4); // value
             lua_rawset(L, -3);
@@ -4944,8 +4988,12 @@ static bool rbxb_encode_value(
     RbxbInterner& intern,
     const std::unordered_map<const void*, uint32_t>& ptr_to_idx,
     std::string& out,
-    uint8_t& out_tag
+    uint8_t& out_tag,
+    int wire_type = RBXB_NIL
 ) {
+    const bool is_content = !is_attr && (
+        wire_type == RBXB_CONTENT_NONE || wire_type == RBXB_CONTENT_URI || wire_type == RBXB_CONTENT_REF ||
+        (cls_name == "MeshPart" && (key_name == "MeshContent" || key_name == "TextureContent")));
     int abs = lua_absindex(L, val_idx);
     int lt = lua_type(L, abs);
     if (lt == LUA_TBOOLEAN) {
@@ -4956,7 +5004,11 @@ static bool rbxb_encode_value(
     if (lt == LUA_TSTRING) {
         size_t len = 0;
         const char* s = lua_tolstring(L, abs, &len);
-        out_tag = RBXB_STR_RAW;
+        if (wire_type == RBXB_CONTENT_NONE && len == 0) {
+            out_tag = RBXB_CONTENT_NONE;
+            return true;
+        }
+        out_tag = is_content ? RBXB_CONTENT_URI : RBXB_STR_RAW;
         rbxb_put_u32(out, static_cast<uint32_t>(len));
         if (len > 0) out.append(s, len);
         return true;
@@ -4964,6 +5016,15 @@ static bool rbxb_encode_value(
     if (lt == LUA_TNUMBER) {
         double v = lua_tonumber(L, abs);
         if (is_attr) {
+            out_tag = RBXB_F64;
+            rbxb_put_f64(out, v);
+        } else if (wire_type == RBXB_ENUM && v >= 0 && v <= 4294967295.0 && std::floor(v) == v) {
+            out_tag = RBXB_ENUM;
+            rbxb_put_u32(out, static_cast<uint32_t>(v));
+        } else if (wire_type == RBXB_F32 || (cls_name == "Lighting" && key_name == "ClockTime")) {
+            out_tag = RBXB_F32;
+            rbxb_put_f32(out, static_cast<float>(v));
+        } else if (wire_type == RBXB_F64) {
             out_tag = RBXB_F64;
             rbxb_put_f64(out, v);
         } else if (cls_name == "IntValue" && key_name == "Value") {
@@ -5080,7 +5141,7 @@ static bool rbxb_encode_value(
     }
     if (rtype == "Instance") {
         if (is_attr) return false;
-        out_tag = RBXB_REF;
+        out_tag = is_content ? RBXB_CONTENT_REF : RBXB_REF;
         const void* ptr = lua_topointer(L, abs);
         auto it = ptr_to_idx.find(ptr);
         rbxb_put_i32(out, it != ptr_to_idx.end() ? static_cast<int32_t>(it->second) : -1);
@@ -5304,12 +5365,22 @@ int lb_rbxl_serialize_lua(lua_State* L) {
                 lua_pop(L, 1);
             }
             std::sort(keys.begin(), keys.end());
+            lua_pushliteral(L, "_wireTypes");
+            lua_rawget(L, inst_abs);
+            const int wire_types = lua_istable(L, -1) ? lua_gettop(L) : 0;
             for (const auto& k : keys) {
+                int wire_type = RBXB_NIL;
                 lua_pushlstring(L, k.data(), k.size());
+                if (wire_types != 0) {
+                    lua_pushvalue(L, -1);
+                    lua_rawget(L, wire_types);
+                    if (lua_type(L, -1) == LUA_TNUMBER) wire_type = lua_tointeger(L, -1);
+                    lua_pop(L, 1);
+                }
                 lua_rawget(L, p_abs);
                 std::string encoded;
                 uint8_t tag = RBXB_NIL;
-                if (rbxb_encode_value(L, -1, cls_name, k, false, intern, ptr_to_idx, encoded, tag)) {
+                if (rbxb_encode_value(L, -1, cls_name, k, false, intern, ptr_to_idx, encoded, tag, wire_type)) {
                     uint32_t key_id = intern.intern(k);
                     rbxb_put_u32(props_buf, i);
                     rbxb_put_u32(props_buf, key_id);
@@ -5319,6 +5390,7 @@ int lb_rbxl_serialize_lua(lua_State* L) {
                 }
                 lua_pop(L, 1);
             }
+            lua_pop(L, 1); // _wireTypes
         }
         lua_pop(L, 1);
 

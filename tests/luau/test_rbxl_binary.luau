@@ -20,6 +20,8 @@ end
 local mp = roblox.Instance.new("MeshPart")
 check(mp:IsA("BasePart") and mp:IsA("PVInstance") and mp:IsA("Instance"), "MeshPart IsA chain")
 check(mp.Color ~= nil and mp.BrickColor ~= nil and mp.Material ~= nil, "MeshPart visual defaults")
+check(mp.Size.X == 4 and math.abs(mp.Size.Y - 1.2) < 1e-5 and mp.Size.Z == 2, "reflected MeshPart dimensions")
+check(roblox.Instance.new("TrussPart").Size.X == 2 and roblox.Instance.new("CornerWedgePart").Size.Y == 2, "cubic defaults")
 check(mp.CanCollide == true and mp.CanTouch == true and mp.CanQuery == true and mp.CastShadow == true, "MeshPart physics defaults")
 check(mp.Massless == false and mp.Locked == false and mp.Reflectance == 0 and mp.RootPriority == 0, "MeshPart extra defaults")
 check(mp.PivotOffset ~= nil and mp.MeshId == "" and mp.TextureID == "", "MeshPart mesh defaults")
@@ -135,6 +137,14 @@ local attrBlob = string.pack("<I4", 4)
 	.. string.pack("<I4", 6) .. "offset" .. string.char(0x11) .. string.pack("<fff", 1, 2, 3)
 
 local srcCode = "return { answer = 42 }"
+-- Integral-valued numbers still have a specific representation on disk.
+-- Use synthetic unknown fields so this cannot pass by matching a property name.
+local function propNumber(name, tag, value)
+	return chunk("PROP", string.pack("<I4I4", 2, #name) .. name .. string.char(tag) .. value, false)
+end
+local float32 = interleaveU32({ rotF32(14) })
+local float64 = string.pack("<d", -21)
+local futureId = interleaveU32({ 3500000055 })
 local rbxl = "<roblox!\x89\xff\x0d\x0a\x1a\x0a"
 	.. string.pack("<I2i4i4I8", 0, 3, 3, 0)
 	.. chunk("INST", string.pack("<I4I4", 0, 17) .. "ReplicatedStorage" .. string.char(1) .. string.pack("<I4", 1) .. interleaveU32({ zigzag(0) }), true)
@@ -147,6 +157,10 @@ local rbxl = "<roblox!\x89\xff\x0d\x0a\x1a\x0a"
 	.. chunk("PROP", string.pack("<I4I4", 2, 4) .. "Size" .. string.char(0x0E) .. interleaveU32({ rotF32(10) }) .. interleaveU32({ rotF32(1) }) .. interleaveU32({ rotF32(12) }), true)
 	.. chunk("PROP", string.pack("<I4I4", 2, 6) .. "CFrame" .. string.char(0x10) .. string.char(0x02) .. interleaveU32({ rotF32(5) }) .. interleaveU32({ rotF32(6) }) .. interleaveU32({ rotF32(7) }), false)
 	.. chunk("PROP", string.pack("<I4I4", 2, 11) .. "Color3uint8" .. string.char(0x1A) .. string.char(255, 0, 128), false)
+	.. propNumber("FixtureSingle", 0x04, float32)
+	.. propNumber("FixtureDouble", 0x05, float64)
+	.. propNumber("FixtureEnum", 0x12, futureId)
+	.. propNumber("Material", 0x12, interleaveU32({ 1568 }))
 	.. chunk("PROP", propStr(2, "Tags", { "solid\0ground" }), false)
 	.. chunk("PROP", propStr(2, "AttributesSerialize", { attrBlob }), false)
 	.. chunk("PRNT", string.char(0) .. string.pack("<I4", 3) .. interleaveU32({ zigzag(0), zigzag(1), zigzag(1) }) .. interleaveU32({ zigzag(-1), zigzag(1), zigzag(0) }), true)
@@ -160,6 +174,34 @@ local cfg = pRs:FindFirstChild("Config")
 local flr = pRs:FindFirstChild("Floor")
 check(cfg ~= nil and cfg.ClassName == "ModuleScript" and cfg.Source == srcCode, "binary ModuleScript.Source")
 check(flr ~= nil and flr.ClassName == "Part", "binary Part hierarchy")
+check(flr.Material == roblox.Enum.Material.Glass, "resolve material ID to the matching EnumItem")
+check(roblox.Enum.Material.Plastic.Value == 256 and roblox.Enum.Material.Metal.Value == 1088, "stable material IDs")
+check(flr.FixtureSingle == 14 and flr.FixtureDouble == -21 and flr.FixtureEnum == 3500000055, "typed numbers read")
+-- A second read alone cannot detect changes in the on-disk type. Inspect
+-- the exact property record, including chunks over the compression threshold.
+local function hasProp(blob, name, tag, value)
+	local expected = string.pack("<I4", #name) .. name .. string.char(tag) .. value
+	local pos = 33
+	while pos + 15 <= #blob do
+		local kind, compressed, size, _, start = string.unpack("<c4I4I4I4", blob, pos)
+		pos = start + (if compressed > 0 then compressed else size)
+		if kind == "PROP" then
+			local payload = string.sub(blob, start, pos - 1)
+			if compressed > 0 then payload = serde.decompress("zstd", payload) end
+			if string.sub(payload, 5) == expected then return true end
+		end
+	end
+	return false
+end
+local floorBlob = roblox.serializeModel({ flr:Clone() })
+check(hasProp(floorBlob, "Material", 0x12, interleaveU32({ 1568 })), "material token preserved")
+check(hasProp(floorBlob, "FixtureSingle", 0x04, float32), "whole f32 preserved on clone")
+check(hasProp(floorBlob, "FixtureDouble", 0x05, float64), "whole f64 preserved on clone")
+check(hasProp(floorBlob, "FixtureEnum", 0x12, futureId), "unknown token preserved on clone")
+local lighting = roblox.Instance.new("Lighting")
+lighting.ClockTime = 14
+check(hasProp(roblox.serializeModel({ lighting }), "ClockTime", 0x04, float32), "whole Lighting.ClockTime written as f32")
+
 check(flr.Size.X == 10 and flr.Size.Y == 1 and flr.Size.Z == 12, "binary Vector3 Size")
 check(flr.CFrame.X == 5 and flr.CFrame.Y == 6 and flr.CFrame.Z == 7, "binary CFrame position")
 check(flr.Position.X == 5 and flr.Position.Y == 6 and flr.Position.Z == 7, "binary CFrame synced Position")
@@ -195,6 +237,8 @@ serPart.Color = roblox.Color3.fromRGB(10, 120, 240)
 serPart.Anchored = true
 serPart.Transparency = 0.25
 serPart.RootPriority = 3
+serPart.Material = roblox.Enum.Material.Metal
+serPart:SetAttribute("surface", roblox.Enum.Material.Ice)
 serPart:AddTag("rig")
 serPart:AddTag("primary")
 serPart:SetAttribute("label", "unit")
@@ -224,6 +268,8 @@ check(math.abs(rtPart.CFrame._r02 - serPart.CFrame._r02) < 1e-4, "roundtrip CFra
 check(rtPart.Position.X == 12 and rtPart.Position.Y == 34 and rtPart.Position.Z == 56, "roundtrip Position sync")
 check(math.abs(rtPart.Color.R - 10 / 255) < 1e-2 and math.abs(rtPart.Color.G - 120 / 255) < 1e-2 and math.abs(rtPart.Color.B - 240 / 255) < 1e-2, "roundtrip Color3uint8")
 check(rtPart.Anchored == true and rtPart.Transparency == 0.25 and rtPart.RootPriority == 3, "roundtrip bool/f32/i32")
+check(rtPart.Material == roblox.Enum.Material.Metal, "roundtrip Material")
+check(rtPart:GetAttribute("surface") == roblox.Enum.Material.Ice, "roundtrip material attribute")
 check(rtModel ~= nil and rtModel.PrimaryPart == rtPart, "roundtrip Model.PrimaryPart Ref")
 check(rtObj ~= nil and rtObj.Value == rtPart, "roundtrip ObjectValue.Value Ref")
 check(rtPart:HasTag("rig") and rtPart:HasTag("primary") and #rtPart:GetTags() == 2, "roundtrip Tags")
@@ -245,6 +291,37 @@ local rtRoots = roblox.deserializeModel(binModel)
 check(#rtRoots == 1 and rtRoots[1].Name == "Assets", "serializeModel root")
 check(rtRoots[1]:FindFirstChild("Data", true).Source == serMod.Source, "serializeModel ModuleScript.Source")
 check(rtRoots[1]:FindFirstChild("RootPart", true).Color ~= nil, "serializeModel Part.Color")
+
+-- Content columns interleave discriminators, but only URI slots consume
+-- strings and only object slots consume a delta in the reference stream.
+do
+	local seq = interleaveU32({ zigzag(0), zigzag(1), zigzag(1), zigzag(1), zigzag(1) })
+	local uri = "rbxasset://test/fixture.mesh"
+	local content = interleaveU32({ zigzag(0), zigzag(1), zigzag(2), zigzag(2), zigzag(1) })
+		.. string.pack("<I4s4s4I4", 2, uri, "", 2)
+		.. interleaveU32({ zigzag(4), zigzag(-3) }) .. string.pack("<I4", 0)
+	local mixed = string.sub(rbxl, 1, 14) .. string.pack("<I2i4i4I8", 0, 1, 5, 0)
+		.. chunk("INST", string.pack("<I4s4BI4", 0, "MeshPart", 0, 5) .. seq)
+		.. chunk("PROP", propStr(0, "Name", { "A", "B", "C", "D", "E" }))
+		.. chunk("PROP", string.pack("<I4s4B", 0, "MeshContent", 0x22) .. content)
+		.. chunk("PRNT", string.pack("<BI4", 0, 5) .. seq .. interleaveU32({ zigzag(-1), 0, 0, 0, 0 }))
+		.. "END\0" .. string.pack("<I4I4I4", 0, 0, 0)
+	local fresh = roblox.Instance.new("MeshPart")
+	fresh.MeshContent = uri
+	local single = interleaveU32({ zigzag(1) }) .. string.pack("<I4s4I4I4", 1, uri, 0, 0)
+	check(hasProp(roblox.serializeModel({ fresh }), "MeshContent", 0x22, single), "new mesh URI is a Content property")
+	local parts = roblox.deserializeModel(mixed)
+	check(#parts == 5 and parts[2].MeshContent == uri, "content URI decoded")
+	check(parts[3].MeshContent == parts[5] and parts[4].MeshContent == parts[2], "content object deltas decoded")
+	local saved = roblox.serializeModel(parts)
+	check(hasProp(saved, "MeshContent", 0x22, content), "content None, URI, object and empty URI retain their wire types")
+	local again = roblox.deserializeModel(saved)
+	check(#again == 5 and again[3].MeshContent == again[5] and again[4].MeshContent == again[2], "content objects remapped after save")
+	parts[1].MeshContent = uri
+	parts[2].MeshContent = parts[4]
+	local changed = roblox.deserializeModel(roblox.serializeModel(parts))
+	check(changed[1].MeshContent == uri and changed[2].MeshContent == changed[4], "content reassigned to a different kind")
+end
 
 print(string.format("rbxl binary tests: %d passed, %d failed", passed, failed))
 if failed > 0 then

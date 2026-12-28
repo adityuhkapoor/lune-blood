@@ -45,6 +45,9 @@ const VAL_AXES: u8 = 25u8
 const VAL_COLOR3_U8: u8 = 26u8
 const VAL_STR_ID: u8 = 27u8
 const VAL_ENUM_ITEM: u8 = 28u8
+const VAL_CONTENT_NONE: u8 = 29u8
+const VAL_CONTENT_URI: u8 = 30u8
+const VAL_CONTENT_REF: u8 = 31u8
 
 priv fn rb_u16_le(d: [u8], off: u64) -> u64 {
     d[off].to_u64() | (d[off + 1u64].to_u64() << 8u64)
@@ -1230,17 +1233,39 @@ pub fn rbxl_deserialize_binary(data: [u8]) -> Vec<u8> fails { std.Malformed } {
                             u = u + 1u64
                         }
                     }
+                    // Object IDs are a delta-coded stream independent of URIs.
+                    let obj_count = if sp + 4u64 <= cn { rb_u32_le(chunk, sp).to_u64() } else { 0u64 }
+                    sp = sp + 4u64
+                    let obj_idx: u64 = 0u64
+                    let obj_ref: i32 = 0i32
                     let uri_idx: u64 = 0u64
                     let i: u64 = 0u64
                     while i < count {
                         let st = st_types[i]
-                        if st == 1i32 && uri_idx < uris.len() {
+                        if st == 0i32 {
+                            emit_prop_hdr(mut props_buf, idxs[i], pname_id, VAL_CONTENT_NONE)
+                            prop_count = prop_count + 1u32
+                        } else if st == 1i32 && uri_idx < uris.len() {
                             let uv = uris[uri_idx]
-                            emit_prop_hdr(mut props_buf, idxs[i], pname_id, VAL_STR_RAW)
+                            emit_prop_hdr(mut props_buf, idxs[i], pname_id, VAL_CONTENT_URI)
                             props_buf.push_u32_le(uv.len().to_u32())
                             props_buf.push_str(uv)
                             prop_count = prop_count + 1u32
                             uri_idx = uri_idx + 1u64
+                        } else if st == 2i32 && obj_idx < obj_count && sp + obj_count * 4u64 <= cn {
+                            obj_ref = obj_ref + rb_deinterleave_i32(chunk, sp, obj_count, obj_idx)
+                            let target_idx = if obj_ref < 0i32 {
+                                -1i32
+                            } else {
+                                match ref_to_idx.lookup(obj_ref) {
+                                    .Some(v) => v,
+                                    .None => -1i32,
+                                }
+                            }
+                            emit_prop_hdr(mut props_buf, idxs[i], pname_id, VAL_CONTENT_REF)
+                            rb_push_i32_le(mut props_buf, target_idx)
+                            prop_count = prop_count + 1u32
+                            obj_idx = obj_idx + 1u64
                         }
                         i = i + 1u64
                     }
