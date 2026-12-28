@@ -52,7 +52,8 @@ CLI & Host Runtime (Pure Blood v0.0.24)
 ├── host_datetime.blood  @lune/datetime (std.time, std.sys.Clock)
 ├── host_stdio.blood     @lune/stdio (std.sys.Stdio)
 ├── host_regex.blood     @lune/regex (Blood regex package)
-├── host_net.blood       @lune/net (std.enc percent codec + HTTP/HTTPS client)
+├── host_net.blood       @lune/net (std.enc percent codec + pure-Blood http:// client + curl TLS/redirect fallback)
+├── host_net_srv.blood   Pure-Blood HTTP/1.1 parser/formatter + RFC 6455 WebSocket handshake & frame codec
 ├── host_dispatch.blood  @export("lb_blood_dispatch") host FFI router
 └── ffi_bridge.blood     extern service LuauBridge
 
@@ -77,7 +78,7 @@ Static Native Bridge (C++17 + upstream luau-lang/luau 0.751)
 | `@lune/datetime` | Full | `now`, `fromUnixTimestamp`, `fromIsoDate`, `fromUniversalTime`, `fromLocalTime`, `toIsoDate`, `format*`, `to*Time`, comparisons |
 | `@lune/stdio` | Full | `write`, `ewrite`, `format`, `color`, `style`, `prompt` |
 | `@lune/regex` | Full | `new`, `isMatch`, `find`, `captures`, `replace`, `replaceAll` |
-| `@lune/net` | Partial | `request`, `jsonEncode`, `jsonDecode`, `urlEncode`, `urlDecode` (`serve` / WebSockets planned) |
+| `@lune/net` | Partial | `request` (pure-Blood `http://` fast-path; `curl` fallback for `https://`, redirects, proxies), `serve` (HTTP/1.1 + `ws://` upgrade), `socket` (`ws://` client; `wss://` delegates to upstream), `jsonEncode`, `jsonDecode`, `urlEncode`, `urlDecode` |
 | `@lune/roblox` | Full | `Vector2`, `Vector3`, `CFrame`, `Color3`, `UDim`, `UDim2`, `Enum`, `Instance` (default properties, `CFrame`/`Position` sync, `FindFirstAncestor*`, `GetPropertyChangedSignal`, `GetService`), `NumberRange`, `NumberSequence`, `ColorSequence`, `Font`, `Rect`, `Ray`, `Region3`, `BrickColor`, `PhysicalProperties`, `RaycastParams`, `implementMethod`, `implementProperty`, `typeof`, `getReflectionDatabase`, native binary `.rbxl`/`.rbxm` `serialize*`/`deserialize*` (raw/ZSTD/LZ4), XML `.rbxlx`/`.rbxmx` `serialize*`/`deserialize*` |
 
 ---
@@ -113,7 +114,7 @@ Installs `lune-blood` to `~/.local/bin/lune-blood` (override via `INSTALL_DIR=..
 When invoked as a drop-in replacement for `lune`, `lune-blood` guarantees deterministic compatibility by transparently calling POSIX `execv` into the upstream `lune` binary (discovered via `LUNE_BLOOD_REAL_BIN`, sibling `lune.real`, or `PATH` with self-recursion protection) whenever:
 - `LUNE_BLOOD_PASSTHROUGH=1` is set in the environment,
 - An upstream-only subcommand (`setup`, `build`, `repl`) is invoked, or
-- A script invokes an API not yet implemented natively (`net.serve`, `net.socket`, or unknown `@lune/*` modules).
+- A script invokes an API not yet implemented natively (`net.socket` with `wss://`, or unknown `@lune/*` modules).
 
 ### Usage
 ```sh
@@ -165,6 +166,9 @@ blood test
 
 # Exercise simultaneous binary streams and early exits with POSIX tools
 ./build/lune-blood run tests/luau/test_process_streams.luau
+
+# Exercise native HTTP/1.1 client, net.serve, and ws:// net.socket
+./build/lune-blood run tests/luau/test_net_serve_socket.luau
 
 # Run head-to-head benchmarks against stock lune
 ./scripts/bench.sh

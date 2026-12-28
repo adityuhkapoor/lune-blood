@@ -6,16 +6,24 @@
 #include "luacodegen.h"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <errno.h>
 #include <fcntl.h>
 #include <memory>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <random>
 #include <signal.h>
 #include <string>
+#include <sys/socket.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -161,6 +169,59 @@ struct ChildHandle {
     ~ChildHandle() { teardown(); }
 };
 
+struct HttpServer {
+    uint64_t id = 0;
+    int listen_fd = -1;
+    std::string ip;
+    uint16_t port = 0;
+    bool stopped = false;
+    int handle_request_ref = LUA_NOREF;
+    int handle_ws_ref = LUA_NOREF;
+    int wrapper_ref = LUA_NOREF;
+};
+
+struct HttpConn {
+    uint64_t id = 0;
+    uint64_t server_id = 0;
+    int fd = -1;
+    bool keep_alive = false;
+    bool handling = false;
+    bool close_after_tx = false;
+    std::string rx_buf;
+    std::string tx_buf;
+};
+
+struct WsConn {
+    uint64_t id = 0;
+    int fd = -1;
+    bool is_client = false;
+    bool tcp_connected = true;
+    bool handshake_done = true;
+    bool closed = false;
+    bool close_sent = false;
+    bool has_close_code = false;
+    int close_code = 0;
+    std::string rx_buf;
+    std::string tx_buf;
+    std::string ws_key;
+    std::string frag_buf;
+    std::deque<std::string> inbox;
+    std::deque<ScheduledTask> waiters;
+    bool has_connect_waiter = false;
+    ScheduledTask connect_waiter;
+    int table_ref = LUA_NOREF;
+};
+
+struct LoopbackHttpReq {
+    int fd = -1;
+    bool tcp_connected = false;
+    bool is_head = false;
+    std::string req_bytes;
+    size_t sent = 0;
+    std::string rx_buf;
+    ScheduledTask waiter;
+};
+
 struct RuntimeCtx {
     lua_State* main_L = nullptr;
     bool jit_enabled = true;
@@ -178,6 +239,28 @@ struct RuntimeCtx {
     std::vector<ScheduledTask> deferred;
     std::vector<ScheduledTask> timers;
     std::vector<std::unique_ptr<ChildHandle>> children;
+    uint64_t next_net_id = 1;
+    std::vector<std::unique_ptr<HttpServer>> servers;
+    std::vector<std::unique_ptr<HttpConn>> http_conns;
+    std::vector<std::unique_ptr<WsConn>> ws_conns;
+    std::vector<std::unique_ptr<LoopbackHttpReq>> loopback_reqs;
+
+    void close_all_net() {
+        for (auto& s : servers) {
+            if (s->listen_fd >= 0) { close(s->listen_fd); s->listen_fd = -1; }
+            s->stopped = true;
+        }
+        for (auto& c : http_conns) {
+            if (c->fd >= 0) { close(c->fd); c->fd = -1; }
+        }
+        for (auto& w : ws_conns) {
+            if (w->fd >= 0) { close(w->fd); w->fd = -1; }
+            w->closed = true;
+        }
+        for (auto& r : loopback_reqs) {
+            if (r->fd >= 0) { close(r->fd); r->fd = -1; }
+        }
+    }
 };
 
 static thread_local RuntimeCtx* tl_active_ctx = nullptr;
@@ -2131,20 +2214,917 @@ static int l_net_urlDecode(lua_State* L) {
     return 1;
 }
 
+static inline void append_u16_le(std::string& s, uint16_t v) {
+    char b[2];
+    b[0] = static_cast<char>(v & 0xFFu);
+    b[1] = static_cast<char>((v >> 8) & 0xFFu);
+    s.append(b, 2);
+}
+
+static bool lb_set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return false;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+static void lb_set_cloexec(int fd) {
+    int flags = fcntl(fd, F_GETFD, 0);
+    if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
+static void lb_set_nosigpipe(int fd) {
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#else
+    (void)fd;
+#endif
+}
+
+static ssize_t lb_sock_send(int fd, const char* data, size_t len) {
+#ifdef MSG_NOSIGNAL
+    return send(fd, data, len, MSG_NOSIGNAL);
+#else
+    return send(fd, data, len, 0);
+#endif
+}
+
+static bool lb_sock_flush(int fd, std::string& tx_buf) {
+    while (fd >= 0 && !tx_buf.empty()) {
+        ssize_t n = lb_sock_send(fd, tx_buf.data(), tx_buf.size());
+        if (n > 0) {
+            tx_buf.erase(0, static_cast<size_t>(n));
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return true;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void lb_random_bytes(uint8_t* dst, size_t n) {
+    static thread_local std::mt19937 rng{ std::random_device{}() };
+    for (size_t i = 0; i < n; ++i) {
+        dst[i] = static_cast<uint8_t>(rng() & 0xFFu);
+    }
+}
+
+static std::string lb_base64_encode(const uint8_t* src, size_t len) {
+    static const char* kTbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = static_cast<uint32_t>(src[i]) << 16;
+        if (i + 1 < len) v |= static_cast<uint32_t>(src[i + 1]) << 8;
+        if (i + 2 < len) v |= static_cast<uint32_t>(src[i + 2]);
+        out.push_back(kTbl[(v >> 18) & 0x3Fu]);
+        out.push_back(kTbl[(v >> 12) & 0x3Fu]);
+        out.push_back((i + 1 < len) ? kTbl[(v >> 6) & 0x3Fu] : '=');
+        out.push_back((i + 2 < len) ? kTbl[v & 0x3Fu] : '=');
+    }
+    return out;
+}
+
+static bool lb_ascii_eq_ci(const std::string& a, const char* b) {
+    size_t blen = strlen(b);
+    if (a.size() != blen) return false;
+    for (size_t i = 0; i < blen; ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static bool lb_starts_with_ci(const std::string& s, const char* prefix) {
+    size_t plen = strlen(prefix);
+    if (s.size() < plen) return false;
+    for (size_t i = 0; i < plen; ++i) {
+        unsigned char ca = static_cast<unsigned char>(s[i]);
+        unsigned char cb = static_cast<unsigned char>(prefix[i]);
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static bool lb_parse_url_basic(
+    const std::string& url,
+    const char* scheme,
+    std::string& out_host,
+    uint16_t& out_port,
+    uint16_t default_port,
+    std::string& out_host_hdr,
+    std::string& out_target
+) {
+    if (!lb_starts_with_ci(url, scheme)) return false;
+    size_t off = strlen(scheme);
+    size_t auth_end = url.find_first_of("/?#", off);
+    if (auth_end == std::string::npos) auth_end = url.size();
+    if (auth_end == off) return false;
+    std::string auth = url.substr(off, auth_end - off);
+    out_host_hdr = auth;
+
+    size_t frag = url.find('#', auth_end);
+    if (frag == std::string::npos) frag = url.size();
+    if (auth_end >= frag) {
+        out_target = "/";
+    } else if (url[auth_end] == '?') {
+        out_target = "/" + url.substr(auth_end, frag - auth_end);
+    } else {
+        out_target = url.substr(auth_end, frag - auth_end);
+    }
+
+    out_port = default_port;
+    if (auth[0] == '[') {
+        size_t close_b = auth.find(']');
+        if (close_b == std::string::npos || close_b <= 1) return false;
+        out_host = auth.substr(1, close_b - 1);
+        if (close_b + 1 < auth.size()) {
+            if (auth[close_b + 1] != ':') return false;
+            int p = atoi(auth.substr(close_b + 2).c_str());
+            if (p <= 0 || p > 65535) return false;
+            out_port = static_cast<uint16_t>(p);
+        }
+    } else {
+        size_t colon = auth.rfind(':');
+        if (colon != std::string::npos) {
+            out_host = auth.substr(0, colon);
+            int p = atoi(auth.substr(colon + 1).c_str());
+            if (p <= 0 || p > 65535) return false;
+            out_port = static_cast<uint16_t>(p);
+        } else {
+            out_host = auth;
+        }
+    }
+    return !out_host.empty();
+}
+
+static bool lb_has_proxy_env() {
+    const char* keys[] = { "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", nullptr };
+    for (int i = 0; keys[i]; ++i) {
+        const char* v = getenv(keys[i]);
+        if (v && v[0] != '\0') return true;
+    }
+    return false;
+}
+
+static bool lb_is_loopback_host(const std::string& host) {
+    return host == "127.0.0.1" || host == "::1" || lb_ascii_eq_ci(host, "localhost");
+}
+
+static HttpServer* find_server(RuntimeCtx* ctx, uint64_t id) {
+    for (auto& s : ctx->servers) {
+        if (s->id == id) return s.get();
+    }
+    return nullptr;
+}
+
+static HttpConn* find_http_conn(RuntimeCtx* ctx, uint64_t id) {
+    for (auto& c : ctx->http_conns) {
+        if (c->id == id) return c.get();
+    }
+    return nullptr;
+}
+
+static WsConn* find_ws_conn(RuntimeCtx* ctx, uint64_t id) {
+    for (auto& w : ctx->ws_conns) {
+        if (w->id == id) return w.get();
+    }
+    return nullptr;
+}
+
+static void ws_wake_all_nil(RuntimeCtx* ctx, WsConn* ws) {
+    while (!ws->waiters.empty()) {
+        ScheduledTask t = ws->waiters.front();
+        ws->waiters.pop_front();
+        lua_pushnil(t.co);
+        t.nargs = 1;
+        ctx->deferred.push_back(t);
+    }
+}
+
+static void ws_deliver_message(RuntimeCtx* ctx, WsConn* ws, const std::string& msg) {
+    if (!ws->waiters.empty()) {
+        ScheduledTask t = ws->waiters.front();
+        ws->waiters.pop_front();
+        lua_pushlstring(t.co, msg.data(), msg.size());
+        t.nargs = 1;
+        ctx->deferred.push_back(t);
+    } else {
+        ws->inbox.push_back(msg);
+    }
+}
+
+static void ws_queue_frame(WsConn* ws, uint8_t opcode, const char* data, size_t len) {
+    if (ws->fd < 0) return;
+    std::string req;
+    req.reserve(6 + len);
+    req.push_back(static_cast<char>(opcode));
+    req.push_back(ws->is_client ? 1 : 0);
+    uint8_t mask[4] = {0, 0, 0, 0};
+    if (ws->is_client) lb_random_bytes(mask, 4);
+    req.append(reinterpret_cast<const char*>(mask), 4);
+    if (len > 0) req.append(data, len);
+    std::string frame;
+    if (host_call_str(LB_OP_NET_WS_ENCODE, req, frame) == 0) {
+        ws->tx_buf.append(frame);
+        if (ws->tcp_connected) {
+            if (!lb_sock_flush(ws->fd, ws->tx_buf)) {
+                close(ws->fd);
+                ws->fd = -1;
+                ws->closed = true;
+            }
+        }
+    }
+}
+
+static void ws_mark_closed(RuntimeCtx* ctx, WsConn* ws) {
+    ws->closed = true;
+    if (ws->fd >= 0 && ws->tx_buf.empty()) {
+        close(ws->fd);
+        ws->fd = -1;
+    }
+    ws_wake_all_nil(ctx, ws);
+}
+
+static void ws_pump_rx(RuntimeCtx* ctx, WsConn* ws) {
+    while (!ws->closed && !ws->rx_buf.empty()) {
+        std::string out;
+        if (host_call_str(LB_OP_NET_WS_DECODE, ws->rx_buf, out) != 0) {
+            ws_mark_closed(ctx, ws);
+            return;
+        }
+        if (out.empty() || static_cast<uint8_t>(out[0]) == 0) {
+            return;
+        }
+        if (out.size() < 12) {
+            ws_mark_closed(ctx, ws);
+            return;
+        }
+        uint32_t consumed = read_u32_le(out, 1);
+        uint8_t fin = static_cast<uint8_t>(out[5]);
+        uint8_t opcode = static_cast<uint8_t>(out[6]);
+        uint32_t plen = read_u32_le(out, 8);
+        if (12 + plen > out.size() || consumed > ws->rx_buf.size()) {
+            ws_mark_closed(ctx, ws);
+            return;
+        }
+        const char* pdata = out.data() + 12;
+        std::string payload(pdata, plen);
+        ws->rx_buf.erase(0, consumed);
+
+        if (opcode == 0x8) {
+            if (payload.size() >= 2) {
+                ws->has_close_code = true;
+                ws->close_code = (static_cast<uint8_t>(payload[0]) << 8)
+                    | static_cast<uint8_t>(payload[1]);
+            }
+            if (!ws->close_sent) {
+                ws->close_sent = true;
+                ws_queue_frame(ws, 0x8, payload.data(), payload.size());
+            }
+            ws_mark_closed(ctx, ws);
+            return;
+        } else if (opcode == 0x9) {
+            ws_queue_frame(ws, 0xA, payload.data(), payload.size());
+        } else if (opcode == 0xA) {
+            // Pong: ignore
+        } else if (opcode == 0x1 || opcode == 0x2) {
+            if (fin) {
+                if (!ws->frag_buf.empty()) {
+                    ws->frag_buf.append(payload);
+                    ws_deliver_message(ctx, ws, ws->frag_buf);
+                    ws->frag_buf.clear();
+                } else {
+                    ws_deliver_message(ctx, ws, payload);
+                }
+            } else {
+                ws->frag_buf = std::move(payload);
+            }
+        } else if (opcode == 0x0) {
+            ws->frag_buf.append(payload);
+            if (fin) {
+                ws_deliver_message(ctx, ws, ws->frag_buf);
+                ws->frag_buf.clear();
+            }
+        }
+    }
+}
+
+static int l_ws_send(lua_State* L) {
+    auto* ctx = get_ctx(L);
+    uint64_t ws_id = static_cast<uint64_t>(lua_tonumber(L, lua_upvalueindex(1)));
+    WsConn* ws = ctx ? find_ws_conn(ctx, ws_id) : nullptr;
+    if (!ws || ws->closed || ws->fd < 0) {
+        luaL_error(L, "WebSocket is closed");
+    }
+    ctx->had_side_effect = true;
+    size_t len = 0;
+    const char* data = luaL_checklstring(L, 1, &len);
+    bool as_binary = lua_toboolean(L, 2) != 0;
+    ws_queue_frame(ws, as_binary ? 0x2 : 0x1, data, len);
+    return 0;
+}
+
+static int l_ws_next(lua_State* L) {
+    auto* ctx = get_ctx(L);
+    uint64_t ws_id = static_cast<uint64_t>(lua_tonumber(L, lua_upvalueindex(1)));
+    WsConn* ws = ctx ? find_ws_conn(ctx, ws_id) : nullptr;
+    if (!ws) {
+        lua_pushnil(L);
+        return 1;
+    }
+    if (!ws->inbox.empty()) {
+        std::string msg = std::move(ws->inbox.front());
+        ws->inbox.pop_front();
+        lua_pushlstring(L, msg.data(), msg.size());
+        return 1;
+    }
+    if (ws->closed) {
+        lua_pushnil(L);
+        return 1;
+    }
+    if (L == ctx->main_L) {
+        luaL_error(L, "ws.next() cannot yield on main thread");
+    }
+    lua_pushthread(L);
+    int ref = lua_ref(L, -1);
+    lua_pop(L, 1);
+    ScheduledTask t;
+    t.co = L;
+    t.thread_ref = ref;
+    t.nargs = 1;
+    ws->waiters.push_back(t);
+    return lua_yield(L, 0);
+}
+
+static int l_ws_close(lua_State* L) {
+    auto* ctx = get_ctx(L);
+    uint64_t ws_id = static_cast<uint64_t>(lua_tonumber(L, lua_upvalueindex(1)));
+    WsConn* ws = ctx ? find_ws_conn(ctx, ws_id) : nullptr;
+    if (!ws) return 0;
+    ctx->had_side_effect = true;
+    if (ws->close_sent) return 0;
+    int code = lua_isnumber(L, 1) ? static_cast<int>(lua_tointeger(L, 1)) : 1000;
+    char close_body[2];
+    close_body[0] = static_cast<char>((code >> 8) & 0xFF);
+    close_body[1] = static_cast<char>(code & 0xFF);
+    ws->has_close_code = true;
+    ws->close_code = code;
+    ws->close_sent = true;
+    ws_queue_frame(ws, 0x8, close_body, 2);
+    ws_mark_closed(ctx, ws);
+    return 0;
+}
+
+static int l_ws_index(lua_State* L) {
+    auto* ctx = get_ctx(L);
+    uint64_t ws_id = static_cast<uint64_t>(lua_tonumber(L, lua_upvalueindex(1)));
+    size_t klen = 0;
+    const char* key = luaL_checklstring(L, 2, &klen);
+    if (klen == 9 && memcmp(key, "closeCode", 9) == 0) {
+        WsConn* ws = ctx ? find_ws_conn(ctx, ws_id) : nullptr;
+        if (ws && ws->has_close_code) {
+            lua_pushinteger(L, ws->close_code);
+        } else {
+            lua_pushnil(L);
+        }
+        return 1;
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+static void push_ws_handle(lua_State* L, WsConn* ws) {
+    lua_newtable(L);
+    double id_d = static_cast<double>(ws->id);
+
+    lua_pushnumber(L, id_d);
+    lua_pushcclosure(L, l_ws_send, "ws.send", 1);
+    lua_setfield(L, -2, "send");
+
+    lua_pushnumber(L, id_d);
+    lua_pushcclosure(L, l_ws_next, "ws.next", 1);
+    lua_setfield(L, -2, "next");
+
+    lua_pushnumber(L, id_d);
+    lua_pushcclosure(L, l_ws_close, "ws.close", 1);
+    lua_setfield(L, -2, "close");
+
+    lua_newtable(L);
+    lua_pushnumber(L, id_d);
+    lua_pushcclosure(L, l_ws_index, "ws.__index", 1);
+    lua_setfield(L, -2, "__index");
+    lua_setmetatable(L, -2);
+}
+
+static std::string format_http_response_blood(
+    uint16_t status,
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    const std::string& body
+) {
+    std::string req;
+    req.reserve(64 + body.size() + headers.size() * 32);
+    append_u16_le(req, status);
+    append_u32_le(req, static_cast<uint32_t>(headers.size()));
+    for (const auto& kv : headers) {
+        append_u32_le(req, static_cast<uint32_t>(kv.first.size()));
+        req.append(kv.first);
+        append_u32_le(req, static_cast<uint32_t>(kv.second.size()));
+        req.append(kv.second);
+    }
+    append_u32_le(req, static_cast<uint32_t>(body.size()));
+    req.append(body);
+    std::string resp;
+    if (host_call_str(LB_OP_NET_HTTP_FORMAT, req, resp) != 0) {
+        return "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    }
+    return resp;
+}
+
+static int l_http_finish(lua_State* L) {
+    auto* ctx = get_ctx(L);
+    uint64_t conn_id = static_cast<uint64_t>(lua_tonumber(L, lua_upvalueindex(1)));
+    HttpConn* conn = ctx ? find_http_conn(ctx, conn_id) : nullptr;
+    if (!conn || conn->fd < 0) return 0;
+
+    bool ok = lua_toboolean(L, 1) != 0;
+    uint16_t status = 200;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::string body;
+
+    if (!ok) {
+        const char* err = lua_tostring(L, 2);
+        fprintf(stderr, "net.serve handler error: %s\n", err ? err : "unknown error");
+        status = 500;
+        headers.emplace_back("Content-Type", "text/plain");
+        body = "Internal Server Error";
+    } else if (lua_isstring(L, 2)) {
+        size_t blen = 0;
+        const char* b = lua_tolstring(L, 2, &blen);
+        body.assign(b, blen);
+        headers.emplace_back("Content-Type", "text/plain; charset=utf-8");
+    } else if (lua_istable(L, 2)) {
+        lua_getfield(L, 2, "status");
+        if (lua_isnumber(L, -1)) {
+            int st = static_cast<int>(lua_tointeger(L, -1));
+            if (st >= 100 && st <= 599) status = static_cast<uint16_t>(st);
+        }
+        lua_pop(L, 1);
+
+        lua_getfield(L, 2, "headers");
+        if (lua_istable(L, -1)) {
+            lua_pushnil(L);
+            while (lua_next(L, -2) != 0) {
+                if (lua_isstring(L, -2) && lua_isstring(L, -1)) {
+                    size_t kl = 0, vl = 0;
+                    const char* k = lua_tolstring(L, -2, &kl);
+                    const char* v = lua_tolstring(L, -1, &vl);
+                    headers.emplace_back(std::string(k, kl), std::string(v, vl));
+                }
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
+
+        lua_getfield(L, 2, "body");
+        if (lua_isstring(L, -1)) {
+            size_t blen = 0;
+            const char* b = lua_tolstring(L, -1, &blen);
+            body.assign(b, blen);
+        }
+        lua_pop(L, 1);
+    }
+
+    conn->handling = false;
+    conn->tx_buf.append(format_http_response_blood(status, headers, body));
+    conn->close_after_tx = true;
+    if (!lb_sock_flush(conn->fd, conn->tx_buf)) {
+        close(conn->fd);
+        conn->fd = -1;
+    } else if (conn->close_after_tx && conn->tx_buf.empty()) {
+        close(conn->fd);
+        conn->fd = -1;
+    }
+    return 0;
+}
+
+static int l_server_stop(lua_State* L) {
+    auto* ctx = get_ctx(L);
+    uint64_t sid = static_cast<uint64_t>(lua_tonumber(L, lua_upvalueindex(1)));
+    HttpServer* s = ctx ? find_server(ctx, sid) : nullptr;
+    if (s && !s->stopped) {
+        s->stopped = true;
+        if (s->listen_fd >= 0) {
+            close(s->listen_fd);
+            s->listen_fd = -1;
+        }
+    }
+    return 0;
+}
+
+static int l_server_index(lua_State* L) {
+    auto* ctx = get_ctx(L);
+    uint64_t sid = static_cast<uint64_t>(lua_tonumber(L, lua_upvalueindex(1)));
+    size_t klen = 0;
+    const char* key = luaL_checklstring(L, 2, &klen);
+    if (klen == 7 && memcmp(key, "stopped", 7) == 0) {
+        HttpServer* s = ctx ? find_server(ctx, sid) : nullptr;
+        lua_pushboolean(L, (!s || s->stopped) ? 1 : 0);
+        return 1;
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+static int l_net_serve(lua_State* L) {
+    auto* ctx = get_ctx(L);
+    if (!ctx) luaL_error(L, "net.serve requires active runtime");
+    ctx->had_side_effect = true;
+
+    int port_in = static_cast<int>(luaL_checkinteger(L, 1));
+    if (port_in < 0 || port_in > 65535) {
+        luaL_error(L, "net.serve port must be in 0..65535");
+    }
+
+    std::string address = "127.0.0.1";
+    int req_ref = LUA_NOREF;
+    int ws_ref = LUA_NOREF;
+
+    if (lua_isfunction(L, 2)) {
+        lua_pushvalue(L, 2);
+        req_ref = lua_ref(L, -1);
+        lua_pop(L, 1);
+    } else if (lua_istable(L, 2)) {
+        lua_getfield(L, 2, "address");
+        if (lua_isstring(L, -1)) {
+            size_t al = 0;
+            const char* a = lua_tolstring(L, -1, &al);
+            address.assign(a, al);
+        }
+        lua_pop(L, 1);
+
+        lua_getfield(L, 2, "handleRequest");
+        if (lua_isfunction(L, -1)) {
+            req_ref = lua_ref(L, -1);
+        }
+        lua_pop(L, 1);
+
+        lua_getfield(L, 2, "handleWebSocket");
+        if (lua_isfunction(L, -1)) {
+            ws_ref = lua_ref(L, -1);
+        }
+        lua_pop(L, 1);
+    } else {
+        luaL_error(L, "net.serve expects a handler function or config table");
+    }
+
+    if (req_ref == LUA_NOREF && ws_ref == LUA_NOREF) {
+        luaL_error(L, "net.serve requires handleRequest or handleWebSocket");
+    }
+
+    // Strip http:// prefix if user passed "http://127.0.0.1"
+    if (lb_starts_with_ci(address, "http://")) address = address.substr(7);
+    if (lb_ascii_eq_ci(address, "localhost")) address = "127.0.0.1";
+
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(static_cast<uint16_t>(port_in));
+    if (inet_pton(AF_INET, address.c_str(), &sin.sin_addr) != 1) {
+        if (req_ref != LUA_NOREF) lua_unref(L, req_ref);
+        if (ws_ref != LUA_NOREF) lua_unref(L, ws_ref);
+        luaL_error(L, "Invalid bind address for net.serve: %s", address.c_str());
+    }
+
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) {
+        if (req_ref != LUA_NOREF) lua_unref(L, req_ref);
+        if (ws_ref != LUA_NOREF) lua_unref(L, ws_ref);
+        luaL_error(L, "net.serve socket() failed: %s", strerror(errno));
+    }
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    lb_set_cloexec(lfd);
+    lb_set_nonblocking(lfd);
+    if (bind(lfd, reinterpret_cast<struct sockaddr*>(&sin), sizeof(sin)) != 0) {
+        int e = errno;
+        close(lfd);
+        if (req_ref != LUA_NOREF) lua_unref(L, req_ref);
+        if (ws_ref != LUA_NOREF) lua_unref(L, ws_ref);
+        luaL_error(L, "net.serve bind(%s:%d) failed: %s", address.c_str(), port_in, strerror(e));
+    }
+    if (listen(lfd, 128) != 0) {
+        int e = errno;
+        close(lfd);
+        if (req_ref != LUA_NOREF) lua_unref(L, req_ref);
+        if (ws_ref != LUA_NOREF) lua_unref(L, ws_ref);
+        luaL_error(L, "net.serve listen() failed: %s", strerror(e));
+    }
+
+    struct sockaddr_in bound;
+    socklen_t blen = sizeof(bound);
+    uint16_t actual_port = static_cast<uint16_t>(port_in);
+    if (getsockname(lfd, reinterpret_cast<struct sockaddr*>(&bound), &blen) == 0) {
+        actual_port = ntohs(bound.sin_port);
+    }
+
+    // Small Luau wrapper so handleRequest runs inside pcall and can yield via task.wait() etc.
+    static const char* kWrapperSrc =
+        "return function(fn, arg, finish)\n"
+        "  local ok, res = pcall(fn, arg)\n"
+        "  finish(ok, res)\n"
+        "end\n";
+    size_t wbc_sz = 0;
+    lua_CompileOptions copts = {};
+    copts.optimizationLevel = 2;
+    copts.debugLevel = 1;
+    char* wbc = luau_compile(kWrapperSrc, strlen(kWrapperSrc), &copts, &wbc_sz);
+    int wrapper_ref = LUA_NOREF;
+    if (wbc && luau_load(L, "=net_serve_wrap", wbc, wbc_sz, 0) == 0) {
+        lua_call(L, 0, 1);
+        wrapper_ref = lua_ref(L, -1);
+        lua_pop(L, 1);
+    }
+    free(wbc);
+
+    auto srv = std::make_unique<HttpServer>();
+    srv->id = ctx->next_net_id++;
+    srv->listen_fd = lfd;
+    srv->ip = address;
+    srv->port = actual_port;
+    srv->stopped = false;
+    srv->handle_request_ref = req_ref;
+    srv->handle_ws_ref = ws_ref;
+    srv->wrapper_ref = wrapper_ref;
+    uint64_t sid = srv->id;
+    ctx->servers.push_back(std::move(srv));
+
+    lua_newtable(L);
+    lua_pushlstring(L, address.data(), address.size());
+    lua_setfield(L, -2, "ip");
+    lua_pushinteger(L, actual_port);
+    lua_setfield(L, -2, "port");
+
+    lua_pushnumber(L, static_cast<double>(sid));
+    lua_pushcclosure(L, l_server_stop, "server.stop", 1);
+    lua_setfield(L, -2, "stop");
+
+    lua_newtable(L);
+    lua_pushnumber(L, static_cast<double>(sid));
+    lua_pushcclosure(L, l_server_index, "server.__index", 1);
+    lua_setfield(L, -2, "__index");
+    lua_setmetatable(L, -2);
+    return 1;
+}
+
+static int lb_connect_nonblocking_tcp(const std::string& host, uint16_t port, bool& out_connected) {
+    out_connected = false;
+    char port_buf[16];
+    snprintf(port_buf, sizeof(port_buf), "%u", static_cast<unsigned>(port));
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    if (getaddrinfo(host.c_str(), port_buf, &hints, &res) != 0 || !res) {
+        return -1;
+    }
+    int chosen = -1;
+    for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
+        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+        lb_set_cloexec(fd);
+        lb_set_nosigpipe(fd);
+        lb_set_nonblocking(fd);
+        int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (rc == 0) {
+            chosen = fd;
+            out_connected = true;
+            break;
+        }
+        if (errno == EINPROGRESS) {
+            chosen = fd;
+            out_connected = false;
+            break;
+        }
+        close(fd);
+    }
+    freeaddrinfo(res);
+    return chosen;
+}
+
+static int l_net_socket(lua_State* L) {
+    auto* ctx = get_ctx(L);
+    if (!ctx) luaL_error(L, "net.socket requires active runtime");
+
+    size_t ulen = 0;
+    const char* url_c = nullptr;
+    if (lua_isstring(L, 1)) {
+        url_c = lua_tolstring(L, 1, &ulen);
+    } else if (lua_istable(L, 1)) {
+        lua_getfield(L, 1, "url");
+        if (lua_isstring(L, -1)) {
+            url_c = lua_tolstring(L, -1, &ulen);
+        }
+        lua_pop(L, 1);
+    }
+    if (!url_c || ulen == 0) {
+        luaL_error(L, "net.socket expects a WebSocket URL string");
+    }
+    std::string url(url_c, ulen);
+
+    if (lb_starts_with_ci(url, "wss://")) {
+        lua_pushstring(L, "net.socket wss://");
+        lua_replace(L, 1);
+        return l_trigger_fallback(L);
+    }
+
+    std::string host, host_hdr, target;
+    uint16_t port = 80;
+    if (!lb_parse_url_basic(url, "ws://", host, port, 80, host_hdr, target)) {
+        luaL_error(L, "net.socket invalid ws:// URL: %s", url.c_str());
+    }
+
+    ctx->had_side_effect = true;
+    if (L == ctx->main_L) {
+        luaL_error(L, "net.socket() cannot yield on main thread");
+    }
+
+    bool connected = false;
+    int fd = lb_connect_nonblocking_tcp(host, port, connected);
+    if (fd < 0) {
+        luaL_error(L, "net.socket failed to connect to %s:%u", host.c_str(), static_cast<unsigned>(port));
+    }
+
+    uint8_t key_raw[16];
+    lb_random_bytes(key_raw, sizeof(key_raw));
+    std::string ws_key = lb_base64_encode(key_raw, sizeof(key_raw));
+
+    std::string hs = "GET " + target + " HTTP/1.1\r\n"
+        + "Host: " + host_hdr + "\r\n"
+        + "Upgrade: websocket\r\n"
+        + "Connection: Upgrade\r\n"
+        + "Sec-WebSocket-Key: " + ws_key + "\r\n"
+        + "Sec-WebSocket-Version: 13\r\n\r\n";
+
+    auto ws = std::make_unique<WsConn>();
+    ws->id = ctx->next_net_id++;
+    ws->fd = fd;
+    ws->is_client = true;
+    ws->tcp_connected = connected;
+    ws->handshake_done = false;
+    ws->closed = false;
+    ws->ws_key = ws_key;
+    ws->tx_buf = std::move(hs);
+
+    if (connected) {
+        if (!lb_sock_flush(ws->fd, ws->tx_buf)) {
+            close(ws->fd);
+            ws->fd = -1;
+            luaL_error(L, "net.socket failed to send WebSocket handshake");
+        }
+    }
+
+    lua_pushthread(L);
+    int tref = lua_ref(L, -1);
+    lua_pop(L, 1);
+    ws->has_connect_waiter = true;
+    ws->connect_waiter.co = L;
+    ws->connect_waiter.thread_ref = tref;
+    ws->connect_waiter.nargs = 1;
+
+    ctx->ws_conns.push_back(std::move(ws));
+    return lua_yield(L, 0);
+}
+
 static int l_net_request(lua_State* L) {
+    auto* ctx = get_ctx(L);
     std::string req_json;
+    std::string url;
+    std::string method = "GET";
+    std::string body_str;
+    std::vector<std::pair<std::string, std::string>> headers;
+
     if (lua_isstring(L, 1)) {
         size_t len = 0;
-        const char* url = lua_tolstring(L, 1, &len);
+        const char* u = lua_tolstring(L, 1, &len);
+        url.assign(u, len);
         req_json = "{\"url\":";
-        json_append_escaped(req_json, url, len);
+        json_append_escaped(req_json, u, len);
         req_json.push_back('}');
     } else if (lua_istable(L, 1)) {
         std::string err;
         if (!lua_to_json(L, 1, req_json, 0, err)) luaL_error(L, "%s", err.c_str());
+        lua_getfield(L, 1, "url");
+        if (lua_isstring(L, -1)) {
+            size_t len = 0;
+            const char* u = lua_tolstring(L, -1, &len);
+            url.assign(u, len);
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "method");
+        if (lua_isstring(L, -1)) {
+            size_t len = 0;
+            const char* m = lua_tolstring(L, -1, &len);
+            method.assign(m, len);
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "body");
+        if (lua_isstring(L, -1)) {
+            size_t len = 0;
+            const char* b = lua_tolstring(L, -1, &len);
+            body_str.assign(b, len);
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "headers");
+        if (lua_istable(L, -1)) {
+            lua_pushnil(L);
+            while (lua_next(L, -2) != 0) {
+                if (lua_isstring(L, -2) && lua_isstring(L, -1)) {
+                    size_t kl = 0, vl = 0;
+                    const char* k = lua_tolstring(L, -2, &kl);
+                    const char* v = lua_tolstring(L, -1, &vl);
+                    headers.emplace_back(std::string(k, kl), std::string(v, vl));
+                }
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
     } else {
         luaL_error(L, "net.request expects a URL string or request table");
     }
+
+    // Cooperative loopback path: when calling an in-process net.serve() listener from a coroutine,
+    // use a non-blocking TCP socket so drain_scheduler drives both server and client concurrently
+    // with zero deadlock. External http:// requests go straight to pure-Blood LB_OP_NET_REQUEST.
+    if (ctx && L != ctx->main_L && !lb_has_proxy_env() && !ctx->servers.empty()) {
+        std::string host, host_hdr, target;
+        uint16_t port = 80;
+        if (lb_parse_url_basic(url, "http://", host, port, 80, host_hdr, target)) {
+            bool matches_local_server = false;
+            for (const auto& s : ctx->servers) {
+                if (!s->stopped && s->port == port && (lb_is_loopback_host(host) || host == s->ip)) {
+                    matches_local_server = true;
+                    break;
+                }
+            }
+            if (matches_local_server) {
+                if (!lb_ascii_eq_ci(method, "GET")) ctx->had_side_effect = true;
+                std::string raw_req = method + " " + target + " HTTP/1.1\r\n";
+                bool has_host = false, has_conn = false, has_clen = false;
+                for (const auto& kv : headers) {
+                    if (lb_ascii_eq_ci(kv.first, "host")) has_host = true;
+                    if (lb_ascii_eq_ci(kv.first, "connection")) has_conn = true;
+                    if (lb_ascii_eq_ci(kv.first, "content-length")) has_clen = true;
+                    raw_req += kv.first + ": " + kv.second + "\r\n";
+                }
+                if (!has_host) raw_req += "Host: " + host_hdr + "\r\n";
+                if (!has_conn) raw_req += "Connection: close\r\n";
+                if (!has_clen && (!body_str.empty() || lb_ascii_eq_ci(method, "POST")
+                    || lb_ascii_eq_ci(method, "PUT") || lb_ascii_eq_ci(method, "PATCH"))) {
+                    raw_req += "Content-Length: " + std::to_string(body_str.size()) + "\r\n";
+                }
+                raw_req += "\r\n";
+                raw_req += body_str;
+
+                bool connected = false;
+                int fd = lb_connect_nonblocking_tcp(host, port, connected);
+                if (fd < 0) {
+                    luaL_error(L, "Network request failed (loopback connect)");
+                }
+                auto lr = std::make_unique<LoopbackHttpReq>();
+                lr->fd = fd;
+                lr->tcp_connected = connected;
+                lr->is_head = lb_ascii_eq_ci(method, "HEAD");
+                lr->req_bytes = std::move(raw_req);
+                if (connected) {
+                    while (lr->sent < lr->req_bytes.size()) {
+                        ssize_t n = lb_sock_send(fd, lr->req_bytes.data() + lr->sent, lr->req_bytes.size() - lr->sent);
+                        if (n > 0) lr->sent += static_cast<size_t>(n);
+                        else if (n < 0 && errno == EINTR) continue;
+                        else break;
+                    }
+                }
+                lua_pushthread(L);
+                int tref = lua_ref(L, -1);
+                lua_pop(L, 1);
+                lr->waiter.co = L;
+                lr->waiter.thread_ref = tref;
+                lr->waiter.nargs = 1;
+                ctx->loopback_reqs.push_back(std::move(lr));
+                return lua_yield(L, 0);
+            }
+        }
+    }
+
     std::string out;
     if (host_call_str(LB_OP_NET_REQUEST, req_json, out) != 0) luaL_error(L, "%s", out.c_str());
     std::string err;
@@ -2159,8 +3139,8 @@ static int open_lune_net(lua_State* L) {
         {"jsonDecode", l_net_jsonDecode},
         {"urlEncode", l_net_urlEncode},
         {"urlDecode", l_net_urlDecode},
-        {"serve", l_trigger_fallback},
-        {"socket", l_trigger_fallback},
+        {"serve", l_net_serve},
+        {"socket", l_net_socket},
         {nullptr, nullptr},
     };
     lua_newtable(L);
@@ -2306,9 +3286,535 @@ static int open_lune_task(lua_State* L) {
     return 1;
 }
 
+static bool push_parsed_http_req_table(lua_State* L, const std::string& wire, bool& out_is_ws, std::string& out_ws_key, bool& out_keep_alive, uint32_t& out_consumed) {
+    if (wire.empty() || static_cast<uint8_t>(wire[0]) == 0) return false;
+    size_t off = 1;
+    auto need = [&](size_t n) -> bool { return off + n <= wire.size(); };
+    auto rd_u32 = [&](uint32_t& v) -> bool {
+        if (!need(4)) return false;
+        v = read_u32_le(wire, off);
+        off += 4;
+        return true;
+    };
+    auto rd_str = [&](std::string& s) -> bool {
+        uint32_t len = 0;
+        if (!rd_u32(len) || !need(len)) return false;
+        s.assign(wire.data() + off, len);
+        off += len;
+        return true;
+    };
+
+    std::string method, path, raw_target, body;
+    if (!rd_u32(out_consumed) || !rd_str(method) || !rd_str(path) || !rd_str(raw_target)) return false;
+
+    lua_newtable(L);
+    lua_pushlstring(L, method.data(), method.size());
+    lua_setfield(L, -2, "method");
+    lua_pushlstring(L, path.data(), path.size());
+    lua_setfield(L, -2, "path");
+
+    uint32_t hdr_count = 0;
+    if (!rd_u32(hdr_count)) { lua_pop(L, 1); return false; }
+    lua_newtable(L);
+    for (uint32_t i = 0; i < hdr_count; ++i) {
+        std::string k, v;
+        if (!rd_str(k) || !rd_str(v)) { lua_pop(L, 2); return false; }
+        lua_pushlstring(L, k.data(), k.size());
+        lua_pushlstring(L, v.data(), v.size());
+        lua_rawset(L, -3);
+    }
+    lua_setfield(L, -2, "headers");
+
+    uint32_t q_count = 0;
+    if (!rd_u32(q_count)) { lua_pop(L, 1); return false; }
+    lua_newtable(L);
+    for (uint32_t i = 0; i < q_count; ++i) {
+        std::string k, v;
+        if (!rd_str(k) || !rd_str(v)) { lua_pop(L, 2); return false; }
+        lua_pushlstring(L, k.data(), k.size());
+        lua_pushlstring(L, v.data(), v.size());
+        lua_rawset(L, -3);
+    }
+    lua_setfield(L, -2, "query");
+
+    if (!rd_str(body)) { lua_pop(L, 1); return false; }
+    lua_pushlstring(L, body.data(), body.size());
+    lua_setfield(L, -2, "body");
+
+    if (!need(1)) { lua_pop(L, 1); return false; }
+    out_is_ws = wire[off++] != 0;
+    if (!rd_str(out_ws_key)) { lua_pop(L, 1); return false; }
+    if (!need(1)) { lua_pop(L, 1); return false; }
+    out_keep_alive = wire[off++] != 0;
+    return true;
+}
+
+static void push_loopback_http_response(lua_State* co, const std::string& raw, bool is_head) {
+    size_t sep = raw.find("\r\n\r\n");
+    if (sep == std::string::npos) {
+        lua_newtable(co);
+        lua_pushboolean(co, 0);
+        lua_setfield(co, -2, "ok");
+        lua_pushinteger(co, 0);
+        lua_setfield(co, -2, "statusCode");
+        lua_pushstring(co, "");
+        lua_setfield(co, -2, "statusMessage");
+        lua_newtable(co);
+        lua_setfield(co, -2, "headers");
+        lua_pushstring(co, "");
+        lua_setfield(co, -2, "body");
+        return;
+    }
+    std::string hdr_block = raw.substr(0, sep);
+    std::string body = is_head ? std::string() : raw.substr(sep + 4);
+    int status_code = 0;
+    std::string status_msg;
+
+    lua_newtable(co);
+    lua_newtable(co); // headers
+    size_t pos = 0;
+    bool first_line = true;
+    while (pos <= hdr_block.size()) {
+        size_t eol = hdr_block.find("\r\n", pos);
+        if (eol == std::string::npos) eol = hdr_block.size();
+        std::string line = hdr_block.substr(pos, eol - pos);
+        if (first_line) {
+            first_line = false;
+            size_t sp1 = line.find(' ');
+            if (sp1 != std::string::npos) {
+                size_t sp2 = line.find(' ', sp1 + 1);
+                if (sp2 != std::string::npos) {
+                    status_code = atoi(line.substr(sp1 + 1, sp2 - sp1 - 1).c_str());
+                    status_msg = line.substr(sp2 + 1);
+                } else {
+                    status_code = atoi(line.substr(sp1 + 1).c_str());
+                }
+            }
+        } else if (!line.empty()) {
+            size_t col = line.find(':');
+            if (col != std::string::npos) {
+                std::string k = line.substr(0, col);
+                std::string v = line.substr(col + 1);
+                while (!v.empty() && (v[0] == ' ' || v[0] == '\t')) v.erase(0, 1);
+                while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
+                lua_pushlstring(co, k.data(), k.size());
+                lua_pushlstring(co, v.data(), v.size());
+                lua_rawset(co, -3);
+            }
+        }
+        if (eol == hdr_block.size()) break;
+        pos = eol + 2;
+    }
+    lua_setfield(co, -2, "headers");
+    lua_pushboolean(co, (status_code >= 200 && status_code < 300) ? 1 : 0);
+    lua_setfield(co, -2, "ok");
+    lua_pushinteger(co, status_code);
+    lua_setfield(co, -2, "statusCode");
+    lua_pushlstring(co, status_msg.data(), status_msg.size());
+    lua_setfield(co, -2, "statusMessage");
+    lua_pushlstring(co, body.data(), body.size());
+    lua_setfield(co, -2, "body");
+}
+
+static bool has_active_net(RuntimeCtx* ctx) {
+    for (const auto& s : ctx->servers) {
+        if (!s->stopped && s->listen_fd >= 0) return true;
+    }
+    if (!ctx->loopback_reqs.empty()) return true;
+    for (const auto& w : ctx->ws_conns) {
+        if (w->has_connect_waiter || !w->waiters.empty() || (w->fd >= 0 && !w->tx_buf.empty())) return true;
+    }
+    for (const auto& c : ctx->http_conns) {
+        if (c->handling || (c->fd >= 0 && !c->tx_buf.empty())) return true;
+    }
+    return false;
+}
+
+static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
+    lua_State* L = ctx->main_L;
+    std::vector<struct pollfd> pfds;
+    enum PollKind { PK_SERVER, PK_HTTP, PK_WS, PK_LOOPBACK };
+    struct PollEntry { PollKind kind; size_t idx; };
+    std::vector<PollEntry> entries;
+
+    for (size_t i = 0; i < ctx->servers.size(); ++i) {
+        auto& s = ctx->servers[i];
+        if (!s->stopped && s->listen_fd >= 0) {
+            pfds.push_back({ s->listen_fd, POLLIN, 0 });
+            entries.push_back({ PK_SERVER, i });
+        }
+    }
+    for (size_t i = 0; i < ctx->http_conns.size(); ++i) {
+        auto& c = ctx->http_conns[i];
+        if (c->fd < 0) continue;
+        short ev = 0;
+        if (!c->handling && !c->close_after_tx) ev |= POLLIN;
+        if (!c->tx_buf.empty()) ev |= POLLOUT;
+        if (ev) {
+            pfds.push_back({ c->fd, ev, 0 });
+            entries.push_back({ PK_HTTP, i });
+        }
+    }
+    for (size_t i = 0; i < ctx->ws_conns.size(); ++i) {
+        auto& w = ctx->ws_conns[i];
+        if (w->fd < 0) continue;
+        short ev = 0;
+        if (!w->tcp_connected || !w->tx_buf.empty()) ev |= POLLOUT;
+        if (w->tcp_connected && !w->closed) ev |= POLLIN;
+        if (ev) {
+            pfds.push_back({ w->fd, ev, 0 });
+            entries.push_back({ PK_WS, i });
+        }
+    }
+    for (size_t i = 0; i < ctx->loopback_reqs.size(); ++i) {
+        auto& r = ctx->loopback_reqs[i];
+        if (r->fd < 0) continue;
+        short ev = 0;
+        if (!r->tcp_connected || r->sent < r->req_bytes.size()) ev |= POLLOUT;
+        else ev |= POLLIN;
+        pfds.push_back({ r->fd, ev, 0 });
+        entries.push_back({ PK_LOOPBACK, i });
+    }
+
+    if (pfds.empty()) {
+        if (timeout_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+        }
+        return;
+    }
+
+    int prc = ::poll(pfds.data(), pfds.size(), timeout_ms);
+    if (prc <= 0) return;
+
+    // 1. Accept new connections on active listeners
+    for (size_t pi = 0; pi < entries.size(); ++pi) {
+        if (entries[pi].kind != PK_SERVER) continue;
+        if (!(pfds[pi].revents & POLLIN)) continue;
+        HttpServer* srv = ctx->servers[entries[pi].idx].get();
+        while (!srv->stopped && srv->listen_fd >= 0) {
+            int cfd = accept(srv->listen_fd, nullptr, nullptr);
+            if (cfd < 0) break;
+            lb_set_cloexec(cfd);
+            lb_set_nosigpipe(cfd);
+            lb_set_nonblocking(cfd);
+            auto hc = std::make_unique<HttpConn>();
+            hc->id = ctx->next_net_id++;
+            hc->server_id = srv->id;
+            hc->fd = cfd;
+            ctx->http_conns.push_back(std::move(hc));
+        }
+    }
+
+    // 2. Service HTTP connections (read request / parse / upgrade WS / flush response)
+    char buf[16384];
+    for (size_t pi = 0; pi < entries.size(); ++pi) {
+        if (entries[pi].kind != PK_HTTP) continue;
+        HttpConn* c = ctx->http_conns[entries[pi].idx].get();
+        short re = pfds[pi].revents;
+        if (c->fd >= 0 && (re & POLLOUT) && !c->tx_buf.empty()) {
+            if (!lb_sock_flush(c->fd, c->tx_buf)) {
+                close(c->fd);
+                c->fd = -1;
+            } else if (c->close_after_tx && c->tx_buf.empty()) {
+                close(c->fd);
+                c->fd = -1;
+            }
+        }
+        if (c->fd >= 0 && (re & (POLLIN | POLLHUP | POLLERR)) && !c->handling && !c->close_after_tx) {
+            while (c->fd >= 0) {
+                ssize_t n = recv(c->fd, buf, sizeof(buf), 0);
+                if (n > 0) {
+                    c->rx_buf.append(buf, static_cast<size_t>(n));
+                } else if (n == 0) {
+                    close(c->fd);
+                    c->fd = -1;
+                    break;
+                } else if (errno == EINTR) {
+                    continue;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                } else {
+                    close(c->fd);
+                    c->fd = -1;
+                    break;
+                }
+            }
+            if (c->fd >= 0 && !c->rx_buf.empty()) {
+                std::string wire;
+                if (host_call_str(LB_OP_NET_HTTP_PARSE, c->rx_buf, wire) != 0) {
+                    std::vector<std::pair<std::string, std::string>> h;
+                    c->tx_buf.append(format_http_response_blood(400, h, "Bad Request"));
+                    c->close_after_tx = true;
+                    if (!lb_sock_flush(c->fd, c->tx_buf) || c->tx_buf.empty()) {
+                        close(c->fd);
+                        c->fd = -1;
+                    }
+                    continue;
+                }
+                if (!wire.empty() && static_cast<uint8_t>(wire[0]) == 1) {
+                    HttpServer* srv = find_server(ctx, c->server_id);
+                    if (!srv || srv->stopped) {
+                        close(c->fd);
+                        c->fd = -1;
+                        continue;
+                    }
+                    lua_State* co = lua_newthread(L);
+                    int coref = lua_ref(L, -1);
+                    lua_pop(L, 1);
+
+                    bool is_ws = false, keep_alive = false;
+                    std::string ws_key;
+                    uint32_t consumed = 0;
+                    if (!push_parsed_http_req_table(co, wire, is_ws, ws_key, keep_alive, consumed)) {
+                        lua_unref(L, coref);
+                        close(c->fd);
+                        c->fd = -1;
+                        continue;
+                    }
+                    c->rx_buf.erase(0, consumed);
+
+                    if (is_ws && srv->handle_ws_ref != LUA_NOREF) {
+                        lua_pop(co, 1); // drop req table
+                        std::string accept_key;
+                        host_call_str(LB_OP_NET_WS_ACCEPT_KEY, ws_key, accept_key);
+                        std::vector<std::pair<std::string, std::string>> wh = {
+                            {"Upgrade", "websocket"},
+                            {"Connection", "Upgrade"},
+                            {"Sec-WebSocket-Accept", accept_key},
+                        };
+                        std::string resp101 = format_http_response_blood(101, wh, "");
+
+                        auto ws = std::make_unique<WsConn>();
+                        ws->id = ctx->next_net_id++;
+                        ws->fd = c->fd;
+                        ws->is_client = false;
+                        ws->tcp_connected = true;
+                        ws->handshake_done = true;
+                        ws->rx_buf = std::move(c->rx_buf);
+                        ws->tx_buf = std::move(resp101);
+                        c->fd = -1; // ownership moved to WsConn
+
+                        lb_sock_flush(ws->fd, ws->tx_buf);
+                        WsConn* wsp = ws.get();
+                        ctx->ws_conns.push_back(std::move(ws));
+
+                        lua_getref(co, srv->handle_ws_ref);
+                        push_ws_handle(co, wsp);
+                        ScheduledTask t;
+                        t.co = co;
+                        t.thread_ref = coref;
+                        t.nargs = 1;
+                        ctx->deferred.push_back(t);
+
+                        ws_pump_rx(ctx, wsp);
+                    } else if (srv->handle_request_ref != LUA_NOREF && srv->wrapper_ref != LUA_NOREF) {
+                        c->handling = true;
+                        c->keep_alive = keep_alive;
+                        // Stack of `co` currently has [req_table]. Build wrapper(handler, req, finish).
+                        lua_getref(co, srv->wrapper_ref);
+                        lua_getref(co, srv->handle_request_ref);
+                        lua_pushvalue(co, 1); // req
+                        lua_pushnumber(co, static_cast<double>(c->id));
+                        lua_pushcclosure(co, l_http_finish, "http.finish", 1);
+                        lua_remove(co, 1); // remove original req copy; now [wrapper, handler, req, finish]
+                        ScheduledTask t;
+                        t.co = co;
+                        t.thread_ref = coref;
+                        t.nargs = 3;
+                        ctx->deferred.push_back(t);
+                    } else {
+                        lua_unref(L, coref);
+                        std::vector<std::pair<std::string, std::string>> h;
+                        uint16_t st = is_ws ? 426 : 404;
+                        c->tx_buf.append(format_http_response_blood(st, h, is_ws ? "Upgrade Required" : "Not Found"));
+                        c->close_after_tx = true;
+                        if (!lb_sock_flush(c->fd, c->tx_buf) || c->tx_buf.empty()) {
+                            close(c->fd);
+                            c->fd = -1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Service WebSocket connections (client handshake + bidirectional frames)
+    for (size_t pi = 0; pi < entries.size(); ++pi) {
+        if (entries[pi].kind != PK_WS) continue;
+        WsConn* w = ctx->ws_conns[entries[pi].idx].get();
+        short re = pfds[pi].revents;
+        if (w->fd >= 0 && !w->tcp_connected && (re & (POLLOUT | POLLERR | POLLHUP))) {
+            int err = 0;
+            socklen_t elen = sizeof(err);
+            getsockopt(w->fd, SOL_SOCKET, SO_ERROR, &err, &elen);
+            if (err != 0) {
+                close(w->fd);
+                w->fd = -1;
+                w->closed = true;
+                if (w->has_connect_waiter) {
+                    w->has_connect_waiter = false;
+                    lua_pushnil(w->connect_waiter.co);
+                    w->connect_waiter.nargs = 1;
+                    ctx->deferred.push_back(w->connect_waiter);
+                }
+                continue;
+            }
+            w->tcp_connected = true;
+            lb_sock_flush(w->fd, w->tx_buf);
+        } else if (w->fd >= 0 && (re & POLLOUT) && !w->tx_buf.empty()) {
+            if (!lb_sock_flush(w->fd, w->tx_buf)) {
+                close(w->fd);
+                w->fd = -1;
+                ws_mark_closed(ctx, w);
+            } else if (w->closed && w->tx_buf.empty()) {
+                close(w->fd);
+                w->fd = -1;
+            }
+        }
+        if (w->fd >= 0 && w->tcp_connected && (re & (POLLIN | POLLHUP | POLLERR))) {
+            while (w->fd >= 0) {
+                ssize_t n = recv(w->fd, buf, sizeof(buf), 0);
+                if (n > 0) {
+                    w->rx_buf.append(buf, static_cast<size_t>(n));
+                } else if (n == 0) {
+                    close(w->fd);
+                    w->fd = -1;
+                    if (w->handshake_done && !w->rx_buf.empty()) {
+                        ws_pump_rx(ctx, w);
+                    }
+                    ws_mark_closed(ctx, w);
+                    if (w->has_connect_waiter) {
+                        w->has_connect_waiter = false;
+                        lua_pushnil(w->connect_waiter.co);
+                        w->connect_waiter.nargs = 1;
+                        ctx->deferred.push_back(w->connect_waiter);
+                    }
+                    break;
+                } else if (errno == EINTR) {
+                    continue;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                } else {
+                    close(w->fd);
+                    w->fd = -1;
+                    ws_mark_closed(ctx, w);
+                    break;
+                }
+            }
+            if (!w->handshake_done) {
+                size_t sep = w->rx_buf.find("\r\n\r\n");
+                if (sep != std::string::npos) {
+                    std::string hdr = w->rx_buf.substr(0, sep);
+                    w->rx_buf.erase(0, sep + 4);
+                    std::string expected;
+                    host_call_str(LB_OP_NET_WS_ACCEPT_KEY, w->ws_key, expected);
+                    bool ok101 = (hdr.find(" 101 ") != std::string::npos || hdr.find(" 101\r\n") != std::string::npos);
+                    bool okacc = (hdr.find(expected) != std::string::npos);
+                    if (ok101 && okacc) {
+                        w->handshake_done = true;
+                        if (w->has_connect_waiter) {
+                            w->has_connect_waiter = false;
+                            push_ws_handle(w->connect_waiter.co, w);
+                            w->connect_waiter.nargs = 1;
+                            ctx->deferred.push_back(w->connect_waiter);
+                        }
+                        ws_pump_rx(ctx, w);
+                    } else {
+                        if (w->fd >= 0) { close(w->fd); w->fd = -1; }
+                        ws_mark_closed(ctx, w);
+                        if (w->has_connect_waiter) {
+                            w->has_connect_waiter = false;
+                            lua_pushnil(w->connect_waiter.co);
+                            w->connect_waiter.nargs = 1;
+                            ctx->deferred.push_back(w->connect_waiter);
+                        }
+                    }
+                }
+            } else {
+                ws_pump_rx(ctx, w);
+            }
+        }
+    }
+
+    // 4. Service loopback HTTP client requests (non-blocking same-process net.request)
+    for (size_t pi = 0; pi < entries.size(); ++pi) {
+        if (entries[pi].kind != PK_LOOPBACK) continue;
+        LoopbackHttpReq* r = ctx->loopback_reqs[entries[pi].idx].get();
+        short re = pfds[pi].revents;
+        if (r->fd >= 0 && !r->tcp_connected && (re & (POLLOUT | POLLERR | POLLHUP))) {
+            int err = 0;
+            socklen_t elen = sizeof(err);
+            getsockopt(r->fd, SOL_SOCKET, SO_ERROR, &err, &elen);
+            if (err != 0) {
+                close(r->fd);
+                r->fd = -1;
+                push_loopback_http_response(r->waiter.co, "", r->is_head);
+                r->waiter.nargs = 1;
+                ctx->deferred.push_back(r->waiter);
+                continue;
+            }
+            r->tcp_connected = true;
+        }
+        if (r->fd >= 0 && r->tcp_connected && r->sent < r->req_bytes.size() && (re & POLLOUT)) {
+            while (r->sent < r->req_bytes.size()) {
+                ssize_t n = lb_sock_send(r->fd, r->req_bytes.data() + r->sent, r->req_bytes.size() - r->sent);
+                if (n > 0) r->sent += static_cast<size_t>(n);
+                else if (n < 0 && errno == EINTR) continue;
+                else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                else {
+                    close(r->fd);
+                    r->fd = -1;
+                    push_loopback_http_response(r->waiter.co, r->rx_buf, r->is_head);
+                    r->waiter.nargs = 1;
+                    ctx->deferred.push_back(r->waiter);
+                    break;
+                }
+            }
+        }
+        if (r->fd >= 0 && r->tcp_connected && r->sent >= r->req_bytes.size() && (re & (POLLIN | POLLHUP | POLLERR))) {
+            while (r->fd >= 0) {
+                ssize_t n = recv(r->fd, buf, sizeof(buf), 0);
+                if (n > 0) {
+                    r->rx_buf.append(buf, static_cast<size_t>(n));
+                } else if (n == 0) {
+                    close(r->fd);
+                    r->fd = -1;
+                    push_loopback_http_response(r->waiter.co, r->rx_buf, r->is_head);
+                    r->waiter.nargs = 1;
+                    ctx->deferred.push_back(r->waiter);
+                    break;
+                } else if (errno == EINTR) {
+                    continue;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                } else {
+                    close(r->fd);
+                    r->fd = -1;
+                    push_loopback_http_response(r->waiter.co, r->rx_buf, r->is_head);
+                    r->waiter.nargs = 1;
+                    ctx->deferred.push_back(r->waiter);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Reap completed http_conns and loopback_reqs
+    ctx->http_conns.erase(
+        std::remove_if(ctx->http_conns.begin(), ctx->http_conns.end(),
+            [](const std::unique_ptr<HttpConn>& c) { return c->fd < 0 && !c->handling; }),
+        ctx->http_conns.end()
+    );
+    ctx->loopback_reqs.erase(
+        std::remove_if(ctx->loopback_reqs.begin(), ctx->loopback_reqs.end(),
+            [](const std::unique_ptr<LoopbackHttpReq>& r) { return r->fd < 0; }),
+        ctx->loopback_reqs.end()
+    );
+}
+
 static void drain_scheduler(RuntimeCtx* ctx) {
     lua_State* L = ctx->main_L;
-    while (!ctx->exited && (!ctx->deferred.empty() || !ctx->timers.empty())) {
+    while (!ctx->exited && (!ctx->deferred.empty() || !ctx->timers.empty() || has_active_net(ctx))) {
         // 1. Drain deferred tasks first
         if (!ctx->deferred.empty()) {
             auto batch = std::move(ctx->deferred);
@@ -2328,32 +3834,44 @@ static void drain_scheduler(RuntimeCtx* ctx) {
             }
             continue;
         }
-        // 2. Find earliest timer
+        // 2. If timers exist, check earliest timer
+        bool has_timer = !ctx->timers.empty();
         size_t best = 0;
-        for (size_t i = 1; i < ctx->timers.size(); ++i) {
-            if (ctx->timers[i].wake_at < ctx->timers[best].wake_at) best = i;
-        }
-        ScheduledTask t = ctx->timers[best];
-        ctx->timers.erase(ctx->timers.begin() + static_cast<ptrdiff_t>(best));
-        if (t.cancelled) {
-            if (t.thread_ref != LUA_NOREF) lua_unref(L, t.thread_ref);
-            continue;
-        }
-        double now = monotonic_now_sec();
-        if (t.wake_at > now) {
-            std::this_thread::sleep_for(std::chrono::duration<double>(t.wake_at - now));
-        }
-        if (t.is_wait) {
-            lua_pushnumber(t.co, monotonic_now_sec() - t.started_at);
-        }
-        int status = lua_resume(t.co, L, t.nargs);
-        if (status != LUA_OK && status != LUA_YIELD) {
-            const char* err = lua_tostring(t.co, -1);
-            if (err && strcmp(err, kExitSentinel) != 0) {
-                fprintf(stderr, "%s\n", err);
+        double wait_sec = 0.05;
+        if (has_timer) {
+            for (size_t i = 1; i < ctx->timers.size(); ++i) {
+                if (ctx->timers[i].wake_at < ctx->timers[best].wake_at) best = i;
+            }
+            double now = monotonic_now_sec();
+            wait_sec = ctx->timers[best].wake_at - now;
+            if (wait_sec <= 0.0 || ctx->timers[best].cancelled) {
+                ScheduledTask t = ctx->timers[best];
+                ctx->timers.erase(ctx->timers.begin() + static_cast<ptrdiff_t>(best));
+                if (!t.cancelled) {
+                    if (t.is_wait) {
+                        lua_pushnumber(t.co, monotonic_now_sec() - t.started_at);
+                    }
+                    int status = lua_resume(t.co, L, t.nargs);
+                    if (status != LUA_OK && status != LUA_YIELD) {
+                        const char* err = lua_tostring(t.co, -1);
+                        if (err && strcmp(err, kExitSentinel) != 0) {
+                            fprintf(stderr, "%s\n", err);
+                        }
+                    }
+                }
+                if (t.thread_ref != LUA_NOREF) lua_unref(L, t.thread_ref);
+                continue;
             }
         }
-        if (t.thread_ref != LUA_NOREF) lua_unref(L, t.thread_ref);
+        // 3. Poll network fds (capped at 20 ms when timers or servers are active)
+        int timeout_ms = static_cast<int>(wait_sec * 1000.0);
+        if (timeout_ms < 1) timeout_ms = 1;
+        if (has_active_net(ctx)) {
+            if (timeout_ms > 20) timeout_ms = 20;
+            poll_net(ctx, timeout_ms);
+        } else {
+            std::this_thread::sleep_for(std::chrono::duration<double>(wait_sec));
+        }
     }
 }
 
@@ -2674,6 +4192,7 @@ int32_t lb_run_script(
         rc = ctx.exit_code;
     }
 
+    ctx.close_all_net();
     fflush(stdout);
     fflush(stderr);
     lua_close(L);

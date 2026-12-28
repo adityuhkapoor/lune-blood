@@ -264,17 +264,12 @@ pub fn source_needs_upstream_reason(src: str, allow_native_roblox: bool) -> Opti
     if !allow_native_roblox && src.contains("@lune/roblox") {
         return .Some("@lune/roblox delegated to upstream lune via LUNE_BLOOD_UPSTREAM_ROBLOX=1")
     }
-    if src.contains("net.serve")
-        || src.contains("net[\"serve\"]")
-        || src.contains("net['serve']")
-    {
-        return .Some("net.serve requires upstream lune")
-    }
-    if src.contains("net.socket")
+    if (src.contains("net.socket")
         || src.contains("net[\"socket\"]")
-        || src.contains("net['socket']")
+        || src.contains("net['socket']"))
+        && src.contains("wss://")
     {
-        return .Some("net.socket requires upstream lune")
+        return .Some("net.socket wss:// requires upstream lune")
     }
     let reqs = extract_require_strings(src)
     for r in reqs {

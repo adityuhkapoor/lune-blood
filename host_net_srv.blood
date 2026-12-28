@@ -1,0 +1,696 @@
+namespace lune_blood
+
+// Pure-Blood HTTP/1.1 & RFC 6455 WebSocket wire codec.
+// Shared by:
+// - host_net.blood (pure-Blood http:// client fast-path)
+// - host_dispatch.blood (LB_OP_NET_HTTP_PARSE / FORMAT / WS_ACCEPT_KEY / WS_ENCODE / WS_DECODE)
+// - lune_blood_tests.blood (RFC 6455 & HTTP/1.1 unit tests)
+
+const WS_MAGIC_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const HTTP_MAX_HEADER_BYTES: u64 = 65_536u64
+const HTTP_MAX_BODY_BYTES: u64 = 67_108_864u64
+const WS_MAX_PAYLOAD_BYTES: u64 = 67_108_864u64
+
+pub fn net_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn net_ascii_to_lower(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let i: u64 = 0u64
+    while i < data.len() {
+        out.push_byte(net_ascii_lower_byte(data[i]))
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+pub fn net_ascii_eq_ci(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len() != bb.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if net_ascii_lower_byte(a[i]) != net_ascii_lower_byte(bb[i]) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn net_ascii_contains_ci(haystack: [u8], needle: str) -> bool {
+    let nb: [u8] = needle
+    if nb.len() == 0u64 { return true }
+    if haystack.len() < nb.len() { return false }
+    let limit = haystack.len() - nb.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let matched = true
+        while j < nb.len() {
+            if net_ascii_lower_byte(haystack[i + j]) != net_ascii_lower_byte(nb[j]) {
+                matched = false
+                break
+            }
+            j = j + 1u64
+        }
+        if matched { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn net_trim_ascii_slice(data: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end = data.len()
+    while start < end && (data[start] == 32u8 || data[start] == 9u8 || data[start] == 13u8 || data[start] == 10u8) {
+        start = start + 1u64
+    }
+    while end > start && (data[end - 1u64] == 32u8 || data[end - 1u64] == 9u8 || data[end - 1u64] == 13u8 || data[end - 1u64] == 10u8) {
+        end = end - 1u64
+    }
+    data[start..end]
+}
+
+priv fn net_find_bytes(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len() == 0u64 { return .Some(from) }
+    if hay.len() < needle.len() || from > hay.len() - needle.len() {
+        return .None
+    }
+    let limit = hay.len() - needle.len()
+    let i = from
+    while i <= limit {
+        let j: u64 = 0u64
+        let ok = true
+        while j < needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn net_find_byte(hay: [u8], b: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < hay.len() {
+        if hay[i] == b { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn net_parse_u64_dec(data: [u8]) -> u64 fails { std.Malformed } {
+    let s = net_trim_ascii_slice(data)
+    if s.len() == 0u64 { fail std.Malformed { at: 0u64 } }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s[i]
+        if c < 48u8 || c > 57u8 { fail std.Malformed { at: i } }
+        let digit = (c - 48u8).to_u64()
+        if val > 1_000_000_000_000_000u64 { fail std.Malformed { at: i } }
+        val = val * 10u64 + digit
+        i = i + 1u64
+    }
+    val
+}
+
+priv fn net_parse_u64_hex(data: [u8]) -> u64 fails { std.Malformed } {
+    let s = net_trim_ascii_slice(data)
+    if s.len() == 0u64 { fail std.Malformed { at: 0u64 } }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s[i]
+        if c == 59u8 { break } // Ignore chunk extensions (;ext=val)
+        if c == 32u8 || c == 9u8 { break }
+        let d_opt = std.enc.hex_nibble(c)
+        match d_opt {
+            .Some(d) => {
+                if val > 0x0FFF_FFFF_FFFF_FFFFu64 { fail std.Malformed { at: i } }
+                val = (val << 4u64) | d.to_u64()
+            }
+            .None => { fail std.Malformed { at: i } }
+        }
+        i = i + 1u64
+    }
+    val
+}
+
+priv fn net_read_u32_le_srv(b: [u8], off: u64) -> u64 {
+    if off + 4u64 > b.len() { return 0u64 }
+    b[off].to_u64()
+        | (b[off + 1u64].to_u64() << 8u64)
+        | (b[off + 2u64].to_u64() << 16u64)
+        | (b[off + 3u64].to_u64() << 24u64)
+}
+
+priv fn net_read_u16_le_srv(b: [u8], off: u64) -> u16 {
+    if off + 2u64 > b.len() { return 0u16 }
+    (b[off].to_u16()) | (b[off + 1u64].to_u16() << 8u16)
+}
+
+// Attempt to decode HTTP/1.1 Transfer-Encoding: chunked body starting at `raw[0..]`.
+// Returns .None if more bytes are needed, .Some((decoded_bytes, consumed)) when complete.
+pub fn net_http_try_decode_chunked(raw: [u8]) -> Option<(Vec<u8>, u64)> fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let crlf: [u8; 2] = [13u8, 10u8]
+    let pos: u64 = 0u64
+    while true {
+        let line_end_opt = net_find_bytes(raw, crlf, pos)
+        let line_end = match line_end_opt {
+            .Some(idx) => idx,
+            .None => { return .None }
+        }
+        let chunk_size = net_parse_u64_hex(raw[pos..line_end])?
+        pos = line_end + 2u64
+        if chunk_size == 0u64 {
+            // Optional trailer headers terminated by CRLF (or immediate CRLF)
+            if pos + 2u64 > raw.len() { return .None }
+            if raw[pos] == 13u8 && raw[pos + 1u64] == 10u8 {
+                return .Some((out.into_vec(), pos + 2u64))
+            }
+            let end_hdr: [u8; 4] = [13u8, 10u8, 13u8, 10u8]
+            match net_find_bytes(raw, end_hdr, pos) {
+                .Some(tr_end) => { return .Some((out.into_vec(), tr_end + 4u64)) }
+                .None => { return .None }
+            }
+        }
+        if chunk_size > HTTP_MAX_BODY_BYTES || out.len() + chunk_size > HTTP_MAX_BODY_BYTES {
+            fail std.Malformed { at: pos }
+        }
+        if pos + chunk_size + 2u64 > raw.len() {
+            return .None
+        }
+        out.push_bytes(raw[pos..(pos + chunk_size)])
+        pos = pos + chunk_size
+        if raw[pos] != 13u8 || raw[pos + 1u64] != 10u8 {
+            fail std.Malformed { at: pos }
+        }
+        pos = pos + 2u64
+    }
+    .None
+}
+
+// Decode a complete chunked body (used by HTTP/1.1 client after EOF).
+pub fn net_http_decode_chunked(raw: [u8]) -> Vec<u8> fails { std.Malformed } {
+    match net_http_try_decode_chunked(raw)? {
+        .Some((body, _consumed)) => body,
+        .None => { fail std.Malformed { at: raw.len() } }
+    }
+}
+
+pub fn net_http_reason_phrase(status: u16) -> str {
+    if status == 100u16 { return "Continue" }
+    if status == 101u16 { return "Switching Protocols" }
+    if status == 200u16 { return "OK" }
+    if status == 201u16 { return "Created" }
+    if status == 202u16 { return "Accepted" }
+    if status == 204u16 { return "No Content" }
+    if status == 206u16 { return "Partial Content" }
+    if status == 301u16 { return "Moved Permanently" }
+    if status == 302u16 { return "Found" }
+    if status == 303u16 { return "See Other" }
+    if status == 304u16 { return "Not Modified" }
+    if status == 307u16 { return "Temporary Redirect" }
+    if status == 308u16 { return "Permanent Redirect" }
+    if status == 400u16 { return "Bad Request" }
+    if status == 401u16 { return "Unauthorized" }
+    if status == 403u16 { return "Forbidden" }
+    if status == 404u16 { return "Not Found" }
+    if status == 405u16 { return "Method Not Allowed" }
+    if status == 408u16 { return "Request Timeout" }
+    if status == 409u16 { return "Conflict" }
+    if status == 413u16 { return "Payload Too Large" }
+    if status == 426u16 { return "Upgrade Required" }
+    if status == 429u16 { return "Too Many Requests" }
+    if status == 500u16 { return "Internal Server Error" }
+    if status == 501u16 { return "Not Implemented" }
+    if status == 502u16 { return "Bad Gateway" }
+    if status == 503u16 { return "Service Unavailable" }
+    if status == 504u16 { return "Gateway Timeout" }
+    "OK"
+}
+
+priv fn net_decode_query_component(raw: [u8]) -> str {
+    let plus_fixed = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 43u8 {
+            plus_fixed.push_byte(32u8)
+        } else {
+            plus_fixed.push_byte(raw[i])
+        }
+        i = i + 1u64
+    }
+    try {
+        let dec = std.enc.percent_decode_bytes(plus_fixed.view_of())?
+        std.text.from_utf8_lossy(dec)
+    } catch {
+        std.Malformed { .. } => plus_fixed.into_str_lossy()
+    }
+}
+
+// Parse an HTTP/1.1 request from raw bytes into LB_OP_NET_HTTP_PARSE wire format:
+//   incomplete: [0:u8]
+//   complete:   [1:u8][consumed:u32 LE]
+//               [method_len:u32 LE][method]
+//               [path_len:u32 LE][path]
+//               [raw_target_len:u32 LE][raw_target]
+//               [hdr_count:u32 LE] ([klen:u32 LE][lower_key][vlen:u32 LE][val])*
+//               [query_count:u32 LE] ([klen:u32 LE][decoded_key][vlen:u32 LE][decoded_val])*
+//               [body_len:u32 LE][body]
+//               [is_ws_upgrade:u8]
+//               [ws_key_len:u32 LE][ws_key]
+//               [keep_alive:u8]
+pub fn net_http_parse_request_wire(raw: [u8]) -> Vec<u8> fails { std.Malformed } {
+    let sep: [u8; 4] = [13u8, 10u8, 13u8, 10u8]
+    let hdr_end_opt = net_find_bytes(raw, sep, 0u64)
+    let hdr_end = match hdr_end_opt {
+        .Some(idx) => idx,
+        .None => {
+            if raw.len() > HTTP_MAX_HEADER_BYTES {
+                fail std.Malformed { at: raw.len() }
+            }
+            let inc = std.bytes.Bytes.with_capacity(1u64)
+            inc.push_byte(0u8)
+            return inc.into_vec()
+        }
+    }
+    if hdr_end > HTTP_MAX_HEADER_BYTES {
+        fail std.Malformed { at: hdr_end }
+    }
+    let body_start = hdr_end + 4u64
+    let hdr_bytes = raw[0..hdr_end]
+
+    let crlf: [u8; 2] = [13u8, 10u8]
+    let req_line_end = match net_find_bytes(hdr_bytes, crlf, 0u64) {
+        .Some(idx) => idx,
+        .None => hdr_bytes.len(),
+    }
+    let req_line = hdr_bytes[0..req_line_end]
+    let sp1 = match net_find_byte(req_line, 32u8, 0u64) {
+        .Some(idx) => idx,
+        .None => { fail std.Malformed { at: 0u64 } }
+    }
+    let sp2 = match net_find_byte(req_line, 32u8, sp1 + 1u64) {
+        .Some(idx) => idx,
+        .None => { fail std.Malformed { at: sp1 } }
+    }
+    let method = req_line[0..sp1]
+    let raw_target = req_line[(sp1 + 1u64)..sp2]
+    let version = net_trim_ascii_slice(req_line[(sp2 + 1u64)..req_line.len()])
+    if method.len() == 0u64 || raw_target.len() == 0u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let is_http10 = net_ascii_eq_ci(version, "HTTP/1.0")
+    let is_http11 = net_ascii_eq_ci(version, "HTTP/1.1")
+    if !is_http10 && !is_http11 {
+        fail std.Malformed { at: sp2 + 1u64 }
+    }
+
+    // Parse headers
+    let hdr_keys = Vec.new<str>()
+    let hdr_vals = Vec.new<str>()
+    let content_length: u64 = 0u64
+    let has_content_length = false
+    let is_chunked = false
+    let upgrade_ws = false
+    let conn_upgrade = false
+    let conn_close = false
+    let conn_keep_alive = false
+    let ws_key = ""
+
+    let pos = req_line_end + 2u64
+    while pos < hdr_bytes.len() {
+        let next_end = match net_find_bytes(hdr_bytes, crlf, pos) {
+            .Some(idx) => idx,
+            .None => hdr_bytes.len(),
+        }
+        let line = hdr_bytes[pos..next_end]
+        pos = next_end + 2u64
+        if line.len() == 0u64 { continue }
+        let colon = match net_find_byte(line, 58u8, 0u64) {
+            .Some(idx) => idx,
+            .None => { fail std.Malformed { at: pos } }
+        }
+        let k_raw = net_trim_ascii_slice(line[0..colon])
+        let v_raw = net_trim_ascii_slice(line[(colon + 1u64)..line.len()])
+        if k_raw.len() == 0u64 {
+            fail std.Malformed { at: pos }
+        }
+        let k_low = net_ascii_to_lower(k_raw)
+        let v_str = std.text.from_utf8_lossy(v_raw)
+
+        if net_ascii_eq_ci(k_raw, "content-length") {
+            content_length = net_parse_u64_dec(v_raw)?
+            if content_length > HTTP_MAX_BODY_BYTES {
+                fail std.Malformed { at: pos }
+            }
+            has_content_length = true
+        } else if net_ascii_eq_ci(k_raw, "transfer-encoding") {
+            if net_ascii_contains_ci(v_raw, "chunked") {
+                is_chunked = true
+            }
+        } else if net_ascii_eq_ci(k_raw, "upgrade") {
+            if net_ascii_contains_ci(v_raw, "websocket") {
+                upgrade_ws = true
+            }
+        } else if net_ascii_eq_ci(k_raw, "connection") {
+            if net_ascii_contains_ci(v_raw, "upgrade") { conn_upgrade = true }
+            if net_ascii_contains_ci(v_raw, "close") { conn_close = true }
+            if net_ascii_contains_ci(v_raw, "keep-alive") { conn_keep_alive = true }
+        } else if net_ascii_eq_ci(k_raw, "sec-websocket-key") {
+            ws_key = v_str.clone()
+        }
+
+        hdr_keys.push(move k_low)
+        hdr_vals.push(move v_str)
+    }
+
+    // Parse body (chunked or Content-Length or empty)
+    let consumed = body_start
+    let body_vec = Vec.new<u8>()
+    let remaining = raw[body_start..raw.len()]
+    if is_chunked {
+        match net_http_try_decode_chunked(remaining)? {
+            .Some((decoded, chunk_consumed)) => {
+                body_vec = move decoded
+                consumed = body_start + chunk_consumed
+            }
+            .None => {
+                let inc = std.bytes.Bytes.with_capacity(1u64)
+                inc.push_byte(0u8)
+                return inc.into_vec()
+            }
+        }
+    } else if has_content_length {
+        if remaining.len() < content_length {
+            let inc = std.bytes.Bytes.with_capacity(1u64)
+            inc.push_byte(0u8)
+            return inc.into_vec()
+        }
+        let bb = std.bytes.Bytes.with_capacity(content_length)
+        bb.push_bytes(remaining[0..content_length])
+        body_vec = bb.into_vec()
+        consumed = body_start + content_length
+    }
+
+    // Split path & query string
+    let path_slice = raw_target
+    let query_slice = raw_target[0..0]
+    match net_find_byte(raw_target, 63u8, 0u64) {
+        .Some(qidx) => {
+            path_slice = raw_target[0..qidx]
+            query_slice = raw_target[(qidx + 1u64)..raw_target.len()]
+        }
+        .None => {}
+    }
+
+    let q_keys = Vec.new<str>()
+    let q_vals = Vec.new<str>()
+    if query_slice.len() > 0u64 {
+        let qpos: u64 = 0u64
+        while qpos <= query_slice.len() {
+            let amp = match net_find_byte(query_slice, 38u8, qpos) {
+                .Some(idx) => idx,
+                .None => query_slice.len(),
+            }
+            let pair = query_slice[qpos..amp]
+            if pair.len() > 0u64 {
+                match net_find_byte(pair, 61u8, 0u64) {
+                    .Some(eq_i) => {
+                        q_keys.push(net_decode_query_component(pair[0..eq_i]))
+                        q_vals.push(net_decode_query_component(pair[(eq_i + 1u64)..pair.len()]))
+                    }
+                    .None => {
+                        q_keys.push(net_decode_query_component(pair))
+                        q_vals.push("")
+                    }
+                }
+            }
+            if amp == query_slice.len() { break }
+            qpos = amp + 1u64
+        }
+    }
+
+    let is_ws = upgrade_ws && conn_upgrade && !ws_key.is_empty()
+    let keep_alive = if is_http11 { !conn_close } else { conn_keep_alive }
+
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 128u64)
+    out.push_byte(1u8)
+    out.push_u32_le(consumed.to_u32())
+    out.push_u32_le(method.len().to_u32())
+    out.push_bytes(method)
+    out.push_u32_le(path_slice.len().to_u32())
+    out.push_bytes(path_slice)
+    out.push_u32_le(raw_target.len().to_u32())
+    out.push_bytes(raw_target)
+    out.push_u32_le(hdr_keys.len().to_u32())
+    let hi: u64 = 0u64
+    while hi < hdr_keys.len() {
+        out.push_u32_le(hdr_keys[hi].len().to_u32())
+        out.push_str(hdr_keys[hi])
+        out.push_u32_le(hdr_vals[hi].len().to_u32())
+        out.push_str(hdr_vals[hi])
+        hi = hi + 1u64
+    }
+    out.push_u32_le(q_keys.len().to_u32())
+    let qi: u64 = 0u64
+    while qi < q_keys.len() {
+        out.push_u32_le(q_keys[qi].len().to_u32())
+        out.push_str(q_keys[qi])
+        out.push_u32_le(q_vals[qi].len().to_u32())
+        out.push_str(q_vals[qi])
+        qi = qi + 1u64
+    }
+    out.push_u32_le(body_vec.len().to_u32())
+    out.push_bytes(body_vec)
+    out.push_byte(if is_ws { 1u8 } else { 0u8 })
+    out.push_u32_le(ws_key.len().to_u32())
+    out.push_str(ws_key)
+    out.push_byte(if keep_alive { 1u8 } else { 0u8 })
+    out.into_vec()
+}
+
+// Format an HTTP/1.1 response from LB_OP_NET_HTTP_FORMAT wire request:
+//   [status:u16 LE][hdr_count:u32 LE]([klen:u32 LE][k][vlen:u32 LE][v])*[body_len:u32 LE][body]
+pub fn net_http_format_response_wire(req: [u8]) -> Vec<u8> fails { std.Malformed } {
+    if req.len() < 6u64 { fail std.Malformed { at: 0u64 } }
+    let status = net_read_u16_le_srv(req, 0u64)
+    let hdr_count = net_read_u32_le_srv(req, 2u64)
+    let pos: u64 = 6u64
+
+    let reason = net_http_reason_phrase(status)
+    let hdr_buf = std.bytes.Bytes.with_capacity(256u64)
+    let has_content_len = false
+    let has_connection = false
+
+    let i: u64 = 0u64
+    while i < hdr_count {
+        if pos + 4u64 > req.len() { fail std.Malformed { at: pos } }
+        let klen = net_read_u32_le_srv(req, pos)
+        pos = pos + 4u64
+        if pos + klen + 4u64 > req.len() { fail std.Malformed { at: pos } }
+        let k = req[pos..(pos + klen)]
+        pos = pos + klen
+        let vlen = net_read_u32_le_srv(req, pos)
+        pos = pos + 4u64
+        if pos + vlen > req.len() { fail std.Malformed { at: pos } }
+        let v = req[pos..(pos + vlen)]
+        pos = pos + vlen
+
+        if net_ascii_eq_ci(k, "content-length") { has_content_len = true }
+        if net_ascii_eq_ci(k, "connection") { has_connection = true }
+        hdr_buf.push_bytes(k)
+        hdr_buf.push_str(": ")
+        hdr_buf.push_bytes(v)
+        hdr_buf.push_str("\r\n")
+        i = i + 1u64
+    }
+
+    if pos + 4u64 > req.len() { fail std.Malformed { at: pos } }
+    let body_len = net_read_u32_le_srv(req, pos)
+    pos = pos + 4u64
+    if pos + body_len > req.len() { fail std.Malformed { at: pos } }
+    let body = req[pos..(pos + body_len)]
+
+    let out = std.bytes.Bytes.with_capacity(hdr_buf.len() + body_len + 128u64)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(32u8)
+    out.push_str(reason)
+    out.push_str("\r\n")
+    out.push_bytes(hdr_buf.view_of())
+    if !has_content_len && status != 101u16 && status != 204u16 && status != 304u16 {
+        out.push_str("Content-Length: ")
+        out.push_u64(body_len)
+        out.push_str("\r\n")
+    }
+    if !has_connection && status != 101u16 {
+        out.push_str("Connection: close\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+// Compute RFC 6455 Sec-WebSocket-Accept header value:
+//   base64(sha1(trim(client_key) + "258EAFA5-E914-47DA-95CA-C5AB0C5B511B"))
+pub fn net_ws_accept_key(client_key: [u8]) -> str {
+    let trimmed = net_trim_ascii_slice(client_key)
+    let buf = std.bytes.Bytes.with_capacity(trimmed.len() + WS_MAGIC_GUID.len())
+    buf.push_bytes(trimmed)
+    buf.push_str(WS_MAGIC_GUID)
+    let digest = std.crypto.sha1(buf.view_of())
+    let d_bytes = std.bytes.Bytes.zeroed(20u64)
+    let i: u64 = 0u64
+    while i < 20u64 {
+        d_bytes.set(i, digest[i])
+        i = i + 1u64
+    }
+    std.enc.base64_str(d_bytes.view_of(), std.enc.Base64.Standard)
+}
+
+// Encode a single FIN=1 RFC 6455 WebSocket frame.
+pub fn net_ws_encode_frame(opcode: u8, masked: bool, mask_key: [u8; 4], payload: [u8]) -> Vec<u8> {
+    let plen = payload.len()
+    let extra = if plen < 126u64 { 0u64 } else if plen <= 65_535u64 { 2u64 } else { 8u64 }
+    let mask_bytes = if masked { 4u64 } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(2u64 + extra + mask_bytes + plen)
+
+    out.push_byte(0x80u8 | (opcode & 0x0Fu8))
+    let mask_bit: u8 = if masked { 0x80u8 } else { 0x00u8 }
+    if plen < 126u64 {
+        out.push_byte(mask_bit | plen.to_u8())
+    } else if plen <= 65_535u64 {
+        out.push_byte(mask_bit | 126u8)
+        out.push_u16_be(plen.to_u16())
+    } else {
+        out.push_byte(mask_bit | 127u8)
+        out.push_u64_be(plen)
+    }
+    if masked {
+        out.push_byte(mask_key[0])
+        out.push_byte(mask_key[1])
+        out.push_byte(mask_key[2])
+        out.push_byte(mask_key[3])
+        let i: u64 = 0u64
+        while i < plen {
+            out.push_byte(payload[i] ^ mask_key[i & 3u64])
+            i = i + 1u64
+        }
+    } else {
+        out.push_bytes(payload)
+    }
+    out.into_vec()
+}
+
+// Wire wrapper for LB_OP_NET_WS_ENCODE:
+//   [opcode:u8][masked:u8][mask0..mask3:4B][payload...]
+pub fn net_ws_encode_wire(req: [u8]) -> Vec<u8> fails { std.Malformed } {
+    if req.len() < 6u64 { fail std.Malformed { at: 0u64 } }
+    let opcode = req[0]
+    let masked = req[1] != 0u8
+    let mask: [u8; 4] = [req[2], req[3], req[4], req[5]]
+    net_ws_encode_frame(opcode, masked, mask, req[6..req.len()])
+}
+
+// Decode a single RFC 6455 WebSocket frame from raw bytes into LB_OP_NET_WS_DECODE wire format:
+//   incomplete: [0:u8]
+//   complete:   [1:u8][consumed:u32 LE][fin:u8][opcode:u8][masked:u8][payload_len:u32 LE][payload...]
+pub fn net_ws_decode_wire(raw: [u8]) -> Vec<u8> fails { std.Malformed } {
+    if raw.len() < 2u64 {
+        let inc = std.bytes.Bytes.with_capacity(1u64)
+        inc.push_byte(0u8)
+        return inc.into_vec()
+    }
+    let b0 = raw[0]
+    let b1 = raw[1]
+    // Reserved bits RSV1/2/3 must be 0 when no extension is negotiated.
+    if (b0 & 0x70u8) != 0u8 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let fin = (b0 & 0x80u8) != 0u8
+    let opcode = b0 & 0x0Fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    let len7 = (b1 & 0x7Fu8).to_u64()
+
+    let off: u64 = 2u64
+    let payload_len: u64 = len7
+    if len7 == 126u64 {
+        if raw.len() < off + 2u64 {
+            let inc = std.bytes.Bytes.with_capacity(1u64)
+            inc.push_byte(0u8)
+            return inc.into_vec()
+        }
+        payload_len = (raw[off].to_u64() << 8u64) | raw[off + 1u64].to_u64()
+        off = off + 2u64
+    } else if len7 == 127u64 {
+        if raw.len() < off + 8u64 {
+            let inc = std.bytes.Bytes.with_capacity(1u64)
+            inc.push_byte(0u8)
+            return inc.into_vec()
+        }
+        // RFC 6455: most significant bit of 64-bit length MUST be 0
+        if (raw[off] & 0x80u8) != 0u8 {
+            fail std.Malformed { at: off }
+        }
+        payload_len = (raw[off].to_u64() << 56u64)
+            | (raw[off + 1u64].to_u64() << 48u64)
+            | (raw[off + 2u64].to_u64() << 40u64)
+            | (raw[off + 3u64].to_u64() << 32u64)
+            | (raw[off + 4u64].to_u64() << 24u64)
+            | (raw[off + 5u64].to_u64() << 16u64)
+            | (raw[off + 6u64].to_u64() << 8u64)
+            | raw[off + 7u64].to_u64()
+        off = off + 8u64
+    }
+    if payload_len > WS_MAX_PAYLOAD_BYTES {
+        fail std.Malformed { at: 1u64 }
+    }
+
+    let mask: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    if masked {
+        if raw.len() < off + 4u64 {
+            let inc = std.bytes.Bytes.with_capacity(1u64)
+            inc.push_byte(0u8)
+            return inc.into_vec()
+        }
+        mask[0] = raw[off]
+        mask[1] = raw[off + 1u64]
+        mask[2] = raw[off + 2u64]
+        mask[3] = raw[off + 3u64]
+        off = off + 4u64
+    }
+
+    if raw.len() < off + payload_len {
+        let inc = std.bytes.Bytes.with_capacity(1u64)
+        inc.push_byte(0u8)
+        return inc.into_vec()
+    }
+
+    let consumed = off + payload_len
+    let out = std.bytes.Bytes.with_capacity(12u64 + payload_len)
+    out.push_byte(1u8)
+    out.push_u32_le(consumed.to_u32())
+    out.push_byte(if fin { 1u8 } else { 0u8 })
+    out.push_byte(opcode)
+    out.push_byte(if masked { 1u8 } else { 0u8 })
+    out.push_u32_le(payload_len.to_u32())
+    if masked {
+        let i: u64 = 0u64
+        while i < payload_len {
+            out.push_byte(raw[off + i] ^ mask[i & 3u64])
+            i = i + 1u64
+        }
+    } else {
+        out.push_bytes(raw[off..consumed])
+    }
+    out.into_vec()
+}

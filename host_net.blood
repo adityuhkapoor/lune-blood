@@ -44,24 +44,396 @@ priv fn net_json_escape_into(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')
 }
 
+priv fn has_http_proxy_env() -> bool needs { std.sys.Env } {
+    let keys = ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    for k in keys {
+        match std.sys.Env.var(k) {
+            .Some(v) => {
+                if !v.trim().is_empty() { return true }
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn parse_http_url_parts(url: str) -> Option<(str, u16, str, str)> {
+    let ub: [u8] = url
+    if ub.len() < 7u64 { return .None }
+    if !net_ascii_eq_ci(ub[0..7], "http://") { return .None }
+    let rest = ub[7..ub.len()]
+
+    // Split authority from path/query (and drop #fragment if present)
+    let auth_end = rest.len()
+    let i: u64 = 0u64
+    while i < rest.len() {
+        let c = rest[i]
+        if c == 47u8 || c == 63u8 || c == 35u8 {
+            auth_end = i
+            break
+        }
+        i = i + 1u64
+    }
+    let auth = rest[0..auth_end]
+    if auth.len() == 0u64 { return .None }
+
+    // Drop #fragment from target
+    let target_end = rest.len()
+    let j = auth_end
+    while j < rest.len() {
+        if rest[j] == 35u8 {
+            target_end = j
+            break
+        }
+        j = j + 1u64
+    }
+    let target: str = if auth_end >= target_end {
+        "/"
+    } else if rest[auth_end] == 63u8 {
+        "/${std.text.from_utf8_lossy(rest[auth_end..target_end])}"
+    } else {
+        std.text.from_utf8_lossy(rest[auth_end..target_end])
+    }
+
+    // Parse host[:port], supporting bracketed IPv6 literals like [::1]:8080
+    let host_bytes = auth
+    let port: u16 = 80u16
+    let host_header = std.text.from_utf8_lossy(auth)
+
+    if auth[0] == 91u8 {
+        // IPv6 literal
+        let close_i: u64 = 0u64
+        let found = false
+        let k: u64 = 1u64
+        while k < auth.len() {
+            if auth[k] == 93u8 {
+                close_i = k
+                found = true
+                break
+            }
+            k = k + 1u64
+        }
+        if !found || close_i <= 1u64 { return .None }
+        host_bytes = auth[1..close_i]
+        if close_i + 1u64 < auth.len() {
+            if auth[close_i + 1u64] != 58u8 { return .None }
+            let port_s = std.text.from_utf8_lossy(auth[(close_i + 2u64)..auth.len()])
+            let p_u64 = try { std.num.parse_u64(port_s)? } catch {
+                std.Malformed { .. } => { return .None }
+                std.Overflow => { return .None }
+            }
+            if p_u64 == 0u64 || p_u64 > 65_535u64 { return .None }
+            port = p_u64.to_u16()
+        }
+    } else {
+        let colon_opt: Option<u64> = .None
+        let k: u64 = 0u64
+        while k < auth.len() {
+            if auth[k] == 58u8 { colon_opt = .Some(k) }
+            k = k + 1u64
+        }
+        match colon_opt {
+            .Some(ci) => {
+                host_bytes = auth[0..ci]
+                let port_s = std.text.from_utf8_lossy(auth[(ci + 1u64)..auth.len()])
+                let p_u64 = try { std.num.parse_u64(port_s)? } catch {
+                    std.Malformed { .. } => { return .None }
+                    std.Overflow => { return .None }
+                }
+                if p_u64 == 0u64 || p_u64 > 65_535u64 { return .None }
+                port = p_u64.to_u16()
+            }
+            .None => {}
+        }
+    }
+    if host_bytes.len() == 0u64 { return .None }
+    .Some((std.text.from_utf8_lossy(host_bytes), port, host_header, target))
+}
+
+priv fn connect_tcp_host(host: str, port: u16) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Dns }
+    fails { std.sys.IoError }
+{
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 10i64, nsec: 0i64 })
+    // Fast-path: literal IPv4 / IPv6 address (zero DNS lookup for 127.0.0.1 / ::1)
+    let lit_opt: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match lit_opt {
+        .Some(addr) => { return std.sys.Net.connect(addr, timeout)? }
+        .None => {}
+    }
+
+    let resolved = try {
+        std.sys.Dns.resolve(host)?
+    } catch {
+        _ => {
+            fail std.sys.io(std.sys.IoKind.NotFound, host)
+        }
+    }
+    let addrs = try {
+        std.sys.SocketAddr.from_dns(resolved, port)?
+    } catch {
+        std.Malformed { .. } => {
+            fail std.sys.io(std.sys.IoKind.Invalid, host)
+        }
+    }
+    if addrs.is_empty() {
+        fail std.sys.io(std.sys.IoKind.NotFound, host)
+    }
+    let i: u64 = 0u64
+    let last_err = std.sys.io(std.sys.IoKind.NotFound, host)
+    while i < addrs.len() {
+        try {
+            return std.sys.Net.connect(addrs[i], timeout)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                last_err = std.sys.io(kind, path)
+            }
+        }
+        i = i + 1u64
+    }
+    fail last_err
+}
+
+// Pure-Blood HTTP/1.1 client for plaintext http:// requests.
+// Returns .None if the response is a 3xx redirect with Location (caller falls back to curl).
+priv fn net_request_http_direct(
+    host: str,
+    port: u16,
+    host_header: str,
+    target: str,
+    method: str,
+    hdr_keys: [str],
+    hdr_vals: [str],
+    body_str: str
+) -> Option<str>
+    needs { std.sys.Net, std.sys.Dns }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let req = std.bytes.Bytes.with_capacity(body_str.len() + target.len() + 256u64)
+    req.push_str(method)
+    req.push_byte(32u8)
+    req.push_str(target)
+    req.push_str(" HTTP/1.1\r\n")
+
+    let has_host = false
+    let has_conn = false
+    let has_clen = false
+    let i: u64 = 0u64
+    while i < hdr_keys.len() {
+        let kb: [u8] = hdr_keys[i]
+        if net_ascii_eq_ci(kb, "host") { has_host = true }
+        if net_ascii_eq_ci(kb, "connection") { has_conn = true }
+        if net_ascii_eq_ci(kb, "content-length") { has_clen = true }
+        req.push_str(hdr_keys[i])
+        req.push_str(": ")
+        req.push_str(hdr_vals[i])
+        req.push_str("\r\n")
+        i = i + 1u64
+    }
+    if !has_host {
+        req.push_str("Host: ")
+        req.push_str(host_header)
+        req.push_str("\r\n")
+    }
+    if !has_conn {
+        req.push_str("Connection: close\r\n")
+    }
+    let body_bytes: [u8] = body_str
+    let needs_clen = body_bytes.len() > 0u64
+        || net_ascii_eq_ci(method, "POST")
+        || net_ascii_eq_ci(method, "PUT")
+        || net_ascii_eq_ci(method, "PATCH")
+    if !has_clen && needs_clen {
+        req.push_str("Content-Length: ")
+        req.push_u64(body_bytes.len())
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+    if body_bytes.len() > 0u64 {
+        req.push_bytes(body_bytes)
+    }
+
+    let fd = connect_tcp_host(host, port)?
+    defer std.sys.Net.close_quiet(move fd)
+
+    std.sys.Net.send(fd, req.view_of())?
+
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    while true {
+        let got: u64 = try {
+            std.sys.Net.recv_upto(fd, mut rx, 65_536u64)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .UnexpectedEof || kind is .BrokenPipe {
+                    0u64
+                } else {
+                    fail std.sys.io(kind, host)
+                }
+            }
+        }
+        if got == 0u64 { break }
+        if rx.len() > 67_108_864u64 {
+            fail std.Malformed { at: rx.len() }
+        }
+    }
+
+    let is_head = net_ascii_eq_ci(method, "HEAD")
+    parse_direct_http_response(rx.view_of(), is_head)?
+}
+
+priv fn parse_direct_http_response(raw: [u8], is_head: bool) -> Option<str> fails { std.Malformed } {
+    if raw.len() == 0u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    // Locate \r\n\r\n header/body boundary
+    let hdr_end: u64 = 0u64
+    let found_sep = false
+    if raw.len() >= 4u64 {
+        let i: u64 = 0u64
+        while i + 3u64 < raw.len() {
+            if raw[i] == 13u8 && raw[i + 1u64] == 10u8 && raw[i + 2u64] == 13u8 && raw[i + 3u64] == 10u8 {
+                hdr_end = i
+                found_sep = true
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    if !found_sep {
+        fail std.Malformed { at: 0u64 }
+    }
+    let body_raw = raw[(hdr_end + 4u64)..raw.len()]
+    let hdr_str = std.text.from_utf8_lossy(raw[0..hdr_end])
+
+    let status_code: i64 = 0i64
+    let status_msg = ""
+    let is_chunked = false
+    let has_clen = false
+    let content_length: u64 = 0u64
+    let has_location = false
+
+    let hdr_out = std.bytes.Bytes.with_capacity(256u64)
+    hdr_out.push_byte('{')
+    let first_hdr = true
+
+    let lines = hdr_str.lines()
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let line = lines[li].trim()
+        if li == 0u64 {
+            if !line.starts_with("HTTP/") {
+                fail std.Malformed { at: 0u64 }
+            }
+            let sp1_opt: Option<u64> = try { .Some(line.find(" ")?) } catch { std.NotFound => .None }
+            match sp1_opt {
+                .Some(sp1) => {
+                    let after_ver = line[(sp1 + 1u64)..line.len()].trim_start()
+                    let sp2_opt: Option<u64> = try { .Some(after_ver.find(" ")?) } catch { std.NotFound => .None }
+                    let code_s: str = match sp2_opt {
+                        .Some(sp2) => {
+                            status_msg = after_ver[(sp2 + 1u64)..after_ver.len()].trim()
+                            after_ver[0..sp2].clone()
+                        }
+                        .None => after_ver.clone(),
+                    }
+                    status_code = try { std.num.parse_i64(code_s)? } catch {
+                        std.Malformed { .. } => 0i64
+                        std.Overflow => 0i64
+                    }
+                }
+                .None => { fail std.Malformed { at: 0u64 } }
+            }
+        } else if !line.is_empty() {
+            let c_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound => .None }
+            match c_opt {
+                .Some(ci) => {
+                    let k_trim = line[0..ci].trim()
+                    let v_trim = line[(ci + 1u64)..line.len()].trim()
+                    let kb: [u8] = k_trim
+                    let vb: [u8] = v_trim
+                    if net_ascii_eq_ci(kb, "transfer-encoding") && net_ascii_contains_ci(vb, "chunked") {
+                        is_chunked = true
+                    } else if net_ascii_eq_ci(kb, "content-length") {
+                        let cl_opt: Option<u64> = try { .Some(std.num.parse_u64(v_trim)?) } catch {
+                            std.Malformed { .. } => .None
+                            std.Overflow => .None
+                        }
+                        match cl_opt {
+                            .Some(cl) => {
+                                has_clen = true
+                                content_length = cl
+                            }
+                            .None => {}
+                        }
+                    } else if net_ascii_eq_ci(kb, "location") && !v_trim.is_empty() {
+                        has_location = true
+                    }
+                    if !first_hdr { hdr_out.push_byte(',') }
+                    first_hdr = false
+                    net_json_escape_into(mut hdr_out, k_trim)
+                    hdr_out.push_byte(':')
+                    net_json_escape_into(mut hdr_out, v_trim)
+                }
+                .None => {}
+            }
+        }
+        li = li + 1u64
+    }
+    hdr_out.push_byte('}')
+
+    // Transparently fall back to curl for 3xx redirects so redirect chains work identically.
+    if (status_code == 301i64 || status_code == 302i64 || status_code == 303i64 || status_code == 307i64 || status_code == 308i64) && has_location {
+        return .None
+    }
+
+    let body_str = ""
+    if !is_head && status_code != 204i64 && status_code != 304i64 {
+        if is_chunked {
+            let decoded = net_http_decode_chunked(body_raw)?
+            body_str = std.text.from_utf8_lossy(decoded)
+        } else if has_clen && content_length <= body_raw.len() {
+            body_str = std.text.from_utf8_lossy(body_raw[0..content_length])
+        } else {
+            body_str = std.text.from_utf8_lossy(body_raw)
+        }
+    }
+
+    let hdr_json = hdr_out.to_str()?
+    let ok_s = if status_code >= 200i64 && status_code < 300i64 { "true" } else { "false" }
+    let out = std.bytes.Bytes.with_capacity(body_str.len() + hdr_json.len() + 128u64)
+    out.push_str("{\"ok\":${ok_s},\"statusCode\":${status_code},\"statusMessage\":")
+    net_json_escape_into(mut out, status_msg)
+    out.push_str(",\"headers\":")
+    out.push_str(hdr_json)
+    out.push_str(",\"body\":")
+    net_json_escape_into(mut out, body_str)
+    out.push_byte('}')
+    .Some(out.to_str()?)
+}
+
 // Execute an HTTP/HTTPS request from JSON: { url, method?, headers?, body? }
-// Uses system curl for full TLS/HTTP2/redirect compatibility with zero TLS cert bundling issues.
+// Fast-path: pure-Blood HTTP/1.1 client over std.sys.Dns + std.sys.Net for plaintext http://
+// (zero fork/exec overhead). Falls back transparently to system curl for https://, 3xx redirects,
+// or proxy env vars (HTTP_PROXY / http_proxy / ALL_PROXY / all_proxy).
 pub fn net_request_json(req_json: str) -> str
-    needs { std.sys.Process }
+    needs { std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Dns }
     fails { std.json.Bad, std.sys.IoError, std.NotFound, std.Malformed }
 {
     let root = std.json.Value.parse(req_json)?
     let url = root.get("url")?.as_str() ?? ""
     let method = try { root.get("method")?.as_str() ?? "GET" } catch { std.NotFound => "GET" }
     let body_opt: Option<str> = try { root.get("body")?.as_str() } catch { std.NotFound => .None }
+    let body_str = match body_opt {
+        .Some(bs) => bs,
+        .None => "",
+    }
 
-    let cmd = std.sys.command("curl")
-    cmd.args.push("-sS")
-    cmd.args.push("-L")
-    cmd.args.push("-i")
-    cmd.args.push("-X")
-    cmd.args.push(move method)
-
+    let hdr_keys = Vec.new<str>()
+    let hdr_vals = Vec.new<str>()
     try {
         let hdrs = root.get("headers")?
         match hdrs {
@@ -70,8 +442,8 @@ pub fn net_request_json(req_json: str) -> str
                 while i < keys.len() {
                     match values[i].as_str() {
                         .Some(val) => {
-                            cmd.args.push("-H")
-                            cmd.args.push("${keys[i]}: ${val}")
+                            hdr_keys.push(keys[i].clone())
+                            hdr_vals.push(val.clone())
                         }
                         .None => {}
                     }
@@ -84,24 +456,46 @@ pub fn net_request_json(req_json: str) -> str
         std.NotFound => {}
     }
 
-    match body_opt {
-        .Some(body_str) => {
-            if !body_str.is_empty() {
-                cmd.args.push("--data-binary")
-                cmd.args.push("@-")
-                cmd.args.push(move url)
-                let child = std.sys.spawn_stdin(cmd)?
-                try {
-                    child.write_all(body_str)?
-                } catch {
-                    std.sys.IoError { .. } => {}
+    // Pure-Blood fast-path for plaintext http:// when no proxy env vars are configured.
+    if !has_http_proxy_env() {
+        match parse_http_url_parts(url) {
+            .Some((host, port, host_hdr, target)) => {
+                match net_request_http_direct(host, port, host_hdr, target, method, hdr_keys, hdr_vals, body_str)? {
+                    .Some(resp_json) => { return resp_json }
+                    .None => {} // 3xx redirect -> fall back to curl below
                 }
-                child.close_stdin()
-                let res = child.close()?
-                return parse_curl_http_response(res.stdout)?
             }
+            .None => {}
         }
-        .None => {}
+    }
+
+    let cmd = std.sys.command("curl")
+    cmd.args.push("-sS")
+    cmd.args.push("-L")
+    cmd.args.push("-i")
+    cmd.args.push("-X")
+    cmd.args.push(move method)
+
+    let hi: u64 = 0u64
+    while hi < hdr_keys.len() {
+        cmd.args.push("-H")
+        cmd.args.push("${hdr_keys[hi]}: ${hdr_vals[hi]}")
+        hi = hi + 1u64
+    }
+
+    if !body_str.is_empty() {
+        cmd.args.push("--data-binary")
+        cmd.args.push("@-")
+        cmd.args.push(move url)
+        let child = std.sys.spawn_stdin(cmd)?
+        try {
+            child.write_all(body_str)?
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+        child.close_stdin()
+        let res = child.close()?
+        return parse_curl_http_response(res.stdout)?
     }
 
     cmd.args.push(move url)
