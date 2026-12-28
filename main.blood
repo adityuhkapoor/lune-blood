@@ -32,6 +32,9 @@ pub fn find_real_lune() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.
         .None => {}
     }
 
+    let lune_name = if std.os.windows() { "lune.exe" } else { "lune" }
+    let lune_real_name = if std.os.windows() { "lune.real.exe" } else { "lune.real" }
+
     // 2. Sibling `lune.real` created by `install.sh --replace-path-shims`
     if !self_bin.is_empty() {
         let dir_opt: Option<str> = try {
@@ -41,7 +44,7 @@ pub fn find_real_lune() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.
         }
         match dir_opt {
             .Some(dir) => {
-                let sib = std.path.join(dir, "lune.real")
+                let sib = std.path.join(dir, lune_real_name)
                 if fs_is_file(sib) && !same_resolved_path(sib, self_bin) {
                     return .Some(sib)
                 }
@@ -54,7 +57,7 @@ pub fn find_real_lune() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.
     match std.sys.Env.var("HOME") {
         .Some(home) => {
             if !home.is_empty() {
-                let cand = std.path.join(home, ".local/bin/lune.real")
+                let cand = std.path.join(home, ".local/bin/${lune_real_name}")
                 if fs_is_file(cand) && (self_bin.is_empty() || !same_resolved_path(cand, self_bin)) {
                     return .Some(cand)
                 }
@@ -69,7 +72,7 @@ pub fn find_real_lune() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.
             let dirs = std.path.split_paths(path_env)
             for d in dirs {
                 if !d.is_empty() {
-                    let cand = std.path.join(d, "lune")
+                    let cand = std.path.join(d, lune_name)
                     if fs_is_file(cand) && (self_bin.is_empty() || !same_resolved_path(cand, self_bin)) {
                         return .Some(cand)
                     }

@@ -6,29 +6,138 @@
 #include "luacodegen.h"
 
 #include <algorithm>
-#include <arpa/inet.h>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
-#include <errno.h>
-#include <fcntl.h>
 #include <memory>
+#include <mutex>
+#include <random>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <io.h>
+#include <process.h>
+#include <direct.h>
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <random>
 #include <signal.h>
-#include <string>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
-#include <unordered_map>
-#include <vector>
+#endif
+
+// ---------------------------------------------------------------------------
+// Cross-platform socket & error shims (POSIX <-> Winsock2)
+// ---------------------------------------------------------------------------
+#if defined(_WIN32)
+using lb_sock_t = SOCKET;
+using lb_ssize_t = ptrdiff_t;
+using lb_pollfd = WSAPOLLFD;
+static constexpr lb_sock_t kLbInvalidSock = INVALID_SOCKET;
+
+static void lb_sock_init() {
+    static std::once_flag flag;
+    std::call_once(flag, []() {
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+    });
+}
+static inline bool lb_sock_valid(lb_sock_t s) { return s != INVALID_SOCKET; }
+static inline void lb_sock_close(lb_sock_t s) { closesocket(s); }
+static inline int lb_sock_last_error() { return WSAGetLastError(); }
+static inline bool lb_sock_err_interrupted(int e) { return e == WSAEINTR; }
+static inline bool lb_sock_err_would_block(int e) { return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS; }
+static inline bool lb_sock_err_in_progress(int e) { return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS; }
+static inline int lb_sock_poll(lb_pollfd* fds, size_t nfds, int timeout_ms) {
+    return WSAPoll(fds, static_cast<ULONG>(nfds), timeout_ms);
+}
+static std::string lb_sock_strerror(int e) {
+    char buf[256] = {};
+    DWORD n = FormatMessageA(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        nullptr,
+        static_cast<DWORD>(e),
+        0,
+        buf,
+        static_cast<DWORD>(sizeof(buf) - 1),
+        nullptr
+    );
+    while (n > 0 && (buf[n - 1] == '\r' || buf[n - 1] == '\n' || buf[n - 1] == ' ')) {
+        buf[--n] = '\0';
+    }
+    if (n == 0) {
+        snprintf(buf, sizeof(buf), "WSA error %d", e);
+    }
+    return std::string(buf);
+}
+static std::string lb_win32_strerror(DWORD e) {
+    return lb_sock_strerror(static_cast<int>(e));
+}
+static std::string lb_win_quote_arg(const std::string& arg) {
+    if (!arg.empty() && arg.find_first_of(" \t\n\v\"") == std::string::npos) {
+        return arg;
+    }
+    std::string out;
+    out.push_back('"');
+    size_t bs = 0;
+    for (char c : arg) {
+        if (c == '\\') {
+            ++bs;
+        } else if (c == '"') {
+            out.append(bs * 2 + 1, '\\');
+            out.push_back('"');
+            bs = 0;
+        } else {
+            out.append(bs, '\\');
+            bs = 0;
+            out.push_back(c);
+        }
+    }
+    out.append(bs * 2, '\\');
+    out.push_back('"');
+    return out;
+}
+#else
+using lb_sock_t = int;
+using lb_ssize_t = ssize_t;
+using lb_pollfd = struct pollfd;
+static constexpr lb_sock_t kLbInvalidSock = -1;
+
+static inline void lb_sock_init() {}
+static inline bool lb_sock_valid(lb_sock_t s) { return s >= 0; }
+static inline void lb_sock_close(lb_sock_t s) { close(s); }
+static inline int lb_sock_last_error() { return errno; }
+static inline bool lb_sock_err_interrupted(int e) { return e == EINTR; }
+static inline bool lb_sock_err_would_block(int e) { return e == EAGAIN || e == EWOULDBLOCK; }
+static inline bool lb_sock_err_in_progress(int e) { return e == EINPROGRESS; }
+static inline int lb_sock_poll(lb_pollfd* fds, size_t nfds, int timeout_ms) {
+    return ::poll(fds, nfds, timeout_ms);
+}
+static std::string lb_sock_strerror(int e) {
+    return std::string(strerror(e));
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Out-buffer transport between Blood @export callbacks and C++
@@ -91,6 +200,78 @@ struct ScheduledTask {
     bool cancelled = false;
 };
 
+#if defined(_WIN32)
+struct ChildHandle {
+    HANDLE process_handle = nullptr;
+    HANDLE stdin_h = nullptr;
+    HANDLE stdout_h = nullptr;
+    HANDLE stderr_h = nullptr;
+    bool reaped = false;
+    bool ok = false;
+    int exit_code = -1;
+
+    void close_stdin() {
+        if (stdin_h && stdin_h != INVALID_HANDLE_VALUE) {
+            CloseHandle(stdin_h);
+            stdin_h = nullptr;
+        }
+    }
+    void close_stdout() {
+        if (stdout_h && stdout_h != INVALID_HANDLE_VALUE) {
+            CloseHandle(stdout_h);
+            stdout_h = nullptr;
+        }
+    }
+    void close_stderr() {
+        if (stderr_h && stderr_h != INVALID_HANDLE_VALUE) {
+            CloseHandle(stderr_h);
+            stderr_h = nullptr;
+        }
+    }
+    void record_exit_code() {
+        DWORD code = 0;
+        if (GetExitCodeProcess(process_handle, &code)) {
+            exit_code = static_cast<int>(code);
+            ok = (code == 0);
+        } else {
+            exit_code = -1;
+            ok = false;
+        }
+        CloseHandle(process_handle);
+        process_handle = nullptr;
+        reaped = true;
+    }
+    void wait_reap() {
+        if (reaped || !process_handle) return;
+        WaitForSingleObject(process_handle, INFINITE);
+        record_exit_code();
+    }
+    void kill_child() {
+        if (!reaped && process_handle) {
+            TerminateProcess(process_handle, 1);
+        }
+    }
+    void teardown() {
+        close_stdin();
+        close_stdout();
+        close_stderr();
+        if (!reaped && process_handle) {
+            DWORD r = WaitForSingleObject(process_handle, 0);
+            if (r == WAIT_OBJECT_0) {
+                record_exit_code();
+            } else if (r == WAIT_TIMEOUT) {
+                TerminateProcess(process_handle, 1);
+                wait_reap();
+            } else {
+                CloseHandle(process_handle);
+                process_handle = nullptr;
+                reaped = true;
+            }
+        }
+    }
+    ~ChildHandle() { teardown(); }
+};
+#else
 struct ChildHandle {
     pid_t pid = -1;
     int stdin_fd = -1;
@@ -168,10 +349,11 @@ struct ChildHandle {
     }
     ~ChildHandle() { teardown(); }
 };
+#endif
 
 struct HttpServer {
     uint64_t id = 0;
-    int listen_fd = -1;
+    lb_sock_t listen_fd = kLbInvalidSock;
     std::string ip;
     uint16_t port = 0;
     bool stopped = false;
@@ -183,7 +365,7 @@ struct HttpServer {
 struct HttpConn {
     uint64_t id = 0;
     uint64_t server_id = 0;
-    int fd = -1;
+    lb_sock_t fd = kLbInvalidSock;
     bool keep_alive = false;
     bool handling = false;
     bool close_after_tx = false;
@@ -193,7 +375,7 @@ struct HttpConn {
 
 struct WsConn {
     uint64_t id = 0;
-    int fd = -1;
+    lb_sock_t fd = kLbInvalidSock;
     bool is_client = false;
     bool tcp_connected = true;
     bool handshake_done = true;
@@ -213,7 +395,7 @@ struct WsConn {
 };
 
 struct LoopbackHttpReq {
-    int fd = -1;
+    lb_sock_t fd = kLbInvalidSock;
     bool tcp_connected = false;
     bool is_head = false;
     std::string req_bytes;
@@ -247,18 +429,18 @@ struct RuntimeCtx {
 
     void close_all_net() {
         for (auto& s : servers) {
-            if (s->listen_fd >= 0) { close(s->listen_fd); s->listen_fd = -1; }
+            if (lb_sock_valid(s->listen_fd)) { lb_sock_close(s->listen_fd); s->listen_fd = kLbInvalidSock; }
             s->stopped = true;
         }
         for (auto& c : http_conns) {
-            if (c->fd >= 0) { close(c->fd); c->fd = -1; }
+            if (lb_sock_valid(c->fd)) { lb_sock_close(c->fd); c->fd = kLbInvalidSock; }
         }
         for (auto& w : ws_conns) {
-            if (w->fd >= 0) { close(w->fd); w->fd = -1; }
+            if (lb_sock_valid(w->fd)) { lb_sock_close(w->fd); w->fd = kLbInvalidSock; }
             w->closed = true;
         }
         for (auto& r : loopback_reqs) {
-            if (r->fd >= 0) { close(r->fd); r->fd = -1; }
+            if (lb_sock_valid(r->fd)) { lb_sock_close(r->fd); r->fd = kLbInvalidSock; }
         }
     }
 };
@@ -982,21 +1164,32 @@ static int l_env_index(lua_State* L) {
 
 static int l_env_newindex(lua_State* L) {
     const char* k = luaL_checkstring(L, 2);
+#if defined(_WIN32)
+    if (lua_isnil(L, 3)) {
+        _putenv_s(k, "");
+    } else {
+        const char* v = luaL_checkstring(L, 3);
+        _putenv_s(k, v);
+    }
+#else
     if (lua_isnil(L, 3)) {
         unsetenv(k);
     } else {
         const char* v = luaL_checkstring(L, 3);
         setenv(k, v, 1);
     }
+#endif
     return 0;
 }
 
+#if !defined(_WIN32)
 static void set_cloexec(int fd) {
     if (fd >= 0) {
         int flags = fcntl(fd, F_GETFD, 0);
         if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
     }
 }
+#endif
 
 struct ChildWriterUD {
     ChildHandle* child;
@@ -1009,6 +1202,30 @@ struct ChildReaderUD {
 
 static int l_child_writer_write(lua_State* L) {
     auto* ud = reinterpret_cast<ChildWriterUD*>(luaL_checkudata(L, 1, "ChildProcessWriter"));
+#if defined(_WIN32)
+    if (!ud || !ud->child || !ud->child->stdin_h) {
+        return 0;
+    }
+    size_t len = 0;
+    const char* data = nullptr;
+    if (lua_isbuffer(L, 2)) {
+        data = static_cast<const char*>(lua_tobuffer(L, 2, &len));
+    } else {
+        data = luaL_checklstring(L, 2, &len);
+    }
+    size_t off = 0;
+    while (off < len) {
+        DWORD chunk = static_cast<DWORD>(std::min<size_t>(len - off, 1u << 20));
+        DWORD written = 0;
+        if (!WriteFile(ud->child->stdin_h, data + off, chunk, &written, nullptr)) {
+            DWORD e = GetLastError();
+            if (e == ERROR_BROKEN_PIPE || e == ERROR_NO_DATA) break;
+            luaL_error(L, "ChildProcess stdin write failed: %s", lb_win32_strerror(e).c_str());
+            return 0;
+        }
+        off += static_cast<size_t>(written);
+    }
+#else
     if (!ud || !ud->child || ud->child->stdin_fd < 0) {
         return 0;
     }
@@ -1030,6 +1247,7 @@ static int l_child_writer_write(lua_State* L) {
         }
         off += static_cast<size_t>(n);
     }
+#endif
     return 0;
 }
 
@@ -1047,6 +1265,38 @@ static int l_child_reader_read(lua_State* L) {
         lua_pushnil(L);
         return 1;
     }
+#if defined(_WIN32)
+    HANDLE& h = ud->is_stderr ? ud->child->stderr_h : ud->child->stdout_h;
+    if (!h) {
+        lua_pushnil(L);
+        return 1;
+    }
+    size_t chunk_size = 65536;
+    if (!lua_isnoneornil(L, 2)) {
+        int requested = luaL_checkinteger(L, 2);
+        if (requested <= 0) {
+            lua_pushlstring(L, "", 0);
+            return 1;
+        }
+        chunk_size = static_cast<size_t>(requested);
+    }
+    std::string buf(chunk_size, '\0');
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, &buf[0], static_cast<DWORD>(std::min<size_t>(chunk_size, 1u << 24)), &got, nullptr);
+    if (!ok || got == 0) {
+        if (!ok && GetLastError() == ERROR_BROKEN_PIPE) {
+            if (ud->is_stderr) ud->child->close_stderr();
+            else ud->child->close_stdout();
+        } else if (got == 0) {
+            if (ud->is_stderr) ud->child->close_stderr();
+            else ud->child->close_stdout();
+        }
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushlstring(L, buf.data(), static_cast<size_t>(got));
+    return 1;
+#else
     int& fd = ud->is_stderr ? ud->child->stderr_fd : ud->child->stdout_fd;
     if (fd < 0) {
         lua_pushnil(L);
@@ -1076,6 +1326,7 @@ static int l_child_reader_read(lua_State* L) {
     }
     lua_pushlstring(L, buf.data(), static_cast<size_t>(n));
     return 1;
+#endif
 }
 
 static int l_child_reader_read_to_end(lua_State* L) {
@@ -1084,6 +1335,28 @@ static int l_child_reader_read_to_end(lua_State* L) {
         lua_pushlstring(L, "", 0);
         return 1;
     }
+#if defined(_WIN32)
+    HANDLE& h = ud->is_stderr ? ud->child->stderr_h : ud->child->stdout_h;
+    if (!h) {
+        lua_pushlstring(L, "", 0);
+        return 1;
+    }
+    std::string out;
+    char tmp[16384];
+    while (true) {
+        DWORD got = 0;
+        if (ReadFile(h, tmp, static_cast<DWORD>(sizeof(tmp)), &got, nullptr)) {
+            if (got == 0) break;
+            out.append(tmp, static_cast<size_t>(got));
+        } else {
+            break;
+        }
+    }
+    if (ud->is_stderr) ud->child->close_stderr();
+    else ud->child->close_stdout();
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+#else
     int& fd = ud->is_stderr ? ud->child->stderr_fd : ud->child->stdout_fd;
     if (fd < 0) {
         lua_pushlstring(L, "", 0);
@@ -1107,6 +1380,7 @@ static int l_child_reader_read_to_end(lua_State* L) {
     else ud->child->close_stdout();
     lua_pushlstring(L, out.data(), out.size());
     return 1;
+#endif
 }
 
 static void ensure_child_stream_mets(lua_State* L) {
@@ -1281,6 +1555,122 @@ static int l_process_create(lua_State* L) {
     uint8_t stdout_mode = static_cast<uint8_t>(spec[off++]);
     uint8_t stderr_mode = static_cast<uint8_t>(spec[off++]);
 
+#if defined(_WIN32)
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE in_r = nullptr, in_w = nullptr;
+    HANDLE out_r = nullptr, out_w = nullptr;
+    HANDLE err_r = nullptr, err_w = nullptr;
+    HANDLE nul_r = nullptr, nul_w = nullptr;
+
+    auto close_h = [](HANDLE& h) {
+        if (h && h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+            h = nullptr;
+        }
+    };
+    auto cleanup_handles = [&]() {
+        close_h(in_r); close_h(in_w);
+        close_h(out_r); close_h(out_w);
+        close_h(err_r); close_h(err_w);
+        close_h(nul_r); close_h(nul_w);
+    };
+
+    if (stdin_mode == 0) {
+        if (!CreatePipe(&in_r, &in_w, &sa, 0)) {
+            cleanup_handles();
+            luaL_error(L, "CreatePipe(stdin) failed: %s", lb_win32_strerror(GetLastError()).c_str());
+            return 0;
+        }
+        SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
+    }
+    if (stdout_mode == 0) {
+        if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
+            cleanup_handles();
+            luaL_error(L, "CreatePipe(stdout) failed: %s", lb_win32_strerror(GetLastError()).c_str());
+            return 0;
+        }
+        SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    }
+    if (stderr_mode == 0) {
+        if (!CreatePipe(&err_r, &err_w, &sa, 0)) {
+            cleanup_handles();
+            luaL_error(L, "CreatePipe(stderr) failed: %s", lb_win32_strerror(GetLastError()).c_str());
+            return 0;
+        }
+        SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+    }
+    if (stdin_mode == 2) {
+        nul_r = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+    if (stdout_mode == 2 || stderr_mode == 2) {
+        nul_w = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+
+    STARTUPINFOA si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = (stdin_mode == 0) ? in_r : (stdin_mode == 2 && nul_r && nul_r != INVALID_HANDLE_VALUE ? nul_r : GetStdHandle(STD_INPUT_HANDLE));
+    si.hStdOutput = (stdout_mode == 0) ? out_w : (stdout_mode == 2 && nul_w && nul_w != INVALID_HANDLE_VALUE ? nul_w : GetStdHandle(STD_OUTPUT_HANDLE));
+    si.hStdError = (stderr_mode == 0) ? err_w : (stderr_mode == 2 && nul_w && nul_w != INVALID_HANDLE_VALUE ? nul_w : GetStdHandle(STD_ERROR_HANDLE));
+
+    std::string cmdline;
+    if (args.size() == 3 && args[0] == "cmd" && args[1] == "/C") {
+        cmdline = "cmd /C " + args[2];
+    } else {
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (i > 0) cmdline.push_back(' ');
+            cmdline += lb_win_quote_arg(args[i]);
+        }
+    }
+
+    std::string env_block;
+    if (has_env) {
+        for (const auto& e : envs) {
+            env_block.append(e);
+            env_block.push_back('\0');
+        }
+        env_block.push_back('\0');
+    }
+
+    PROCESS_INFORMATION pi = {};
+    BOOL ok = CreateProcessA(
+        nullptr,
+        &cmdline[0],
+        nullptr,
+        nullptr,
+        TRUE,
+        0,
+        has_env ? static_cast<LPVOID>(&env_block[0]) : nullptr,
+        cwd.empty() ? nullptr : cwd.c_str(),
+        &si,
+        &pi
+    );
+    DWORD spawn_err = ok ? 0 : GetLastError();
+
+    close_h(in_r);
+    close_h(out_w);
+    close_h(err_w);
+    close_h(nul_r);
+    close_h(nul_w);
+
+    if (!ok) {
+        cleanup_handles();
+        luaL_error(L, "Failed to spawn '%s': %s", args[0].c_str(), lb_win32_strerror(spawn_err).c_str());
+        return 0;
+    }
+
+    CloseHandle(pi.hThread);
+    auto handle = std::make_unique<ChildHandle>();
+    handle->process_handle = pi.hProcess;
+    handle->stdin_h = in_w;
+    handle->stdout_h = out_r;
+    handle->stderr_h = err_r;
+    ChildHandle* raw_child = handle.get();
+    ctx->children.push_back(std::move(handle));
+#else
     int in_pipe[2] = {-1, -1};
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
@@ -1403,6 +1793,7 @@ static int l_process_create(lua_State* L) {
     handle->stderr_fd = err_pipe[0];
     ChildHandle* raw_child = handle.get();
     ctx->children.push_back(std::move(handle));
+#endif
 
     ensure_child_stream_mets(L);
 
@@ -2223,19 +2614,28 @@ static inline void append_u16_le(std::string& s, uint16_t v) {
     s.append(b, 2);
 }
 
-static bool lb_set_nonblocking(int fd) {
+static bool lb_set_nonblocking(lb_sock_t fd) {
+#if defined(_WIN32)
+    u_long mode = 1;
+    return ioctlsocket(fd, FIONBIO, &mode) == 0;
+#else
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) return false;
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
 }
 
-static void lb_set_cloexec(int fd) {
+static void lb_set_cloexec(lb_sock_t fd) {
+#if defined(_WIN32)
+    SetHandleInformation(reinterpret_cast<HANDLE>(fd), HANDLE_FLAG_INHERIT, 0);
+#else
     int flags = fcntl(fd, F_GETFD, 0);
     if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+#endif
 }
 
-static void lb_set_nosigpipe(int fd) {
-#ifdef SO_NOSIGPIPE
+static void lb_set_nosigpipe(lb_sock_t fd) {
+#if !defined(_WIN32) && defined(SO_NOSIGPIPE)
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #else
@@ -2243,23 +2643,36 @@ static void lb_set_nosigpipe(int fd) {
 #endif
 }
 
-static ssize_t lb_sock_send(int fd, const char* data, size_t len) {
-#ifdef MSG_NOSIGNAL
+static lb_ssize_t lb_sock_send(lb_sock_t fd, const char* data, size_t len) {
+#if defined(_WIN32)
+    int chunk = static_cast<int>(std::min<size_t>(len, 1u << 24));
+    return static_cast<lb_ssize_t>(send(fd, data, chunk, 0));
+#elif defined(MSG_NOSIGNAL)
     return send(fd, data, len, MSG_NOSIGNAL);
 #else
     return send(fd, data, len, 0);
 #endif
 }
 
-static bool lb_sock_flush(int fd, std::string& tx_buf) {
-    while (fd >= 0 && !tx_buf.empty()) {
-        ssize_t n = lb_sock_send(fd, tx_buf.data(), tx_buf.size());
+static lb_ssize_t lb_sock_recv(lb_sock_t fd, char* buf, size_t len) {
+#if defined(_WIN32)
+    int chunk = static_cast<int>(std::min<size_t>(len, 1u << 24));
+    return static_cast<lb_ssize_t>(recv(fd, buf, chunk, 0));
+#else
+    return recv(fd, buf, len, 0);
+#endif
+}
+
+static bool lb_sock_flush(lb_sock_t fd, std::string& tx_buf) {
+    while (lb_sock_valid(fd) && !tx_buf.empty()) {
+        lb_ssize_t n = lb_sock_send(fd, tx_buf.data(), tx_buf.size());
         if (n > 0) {
             tx_buf.erase(0, static_cast<size_t>(n));
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            return true;
+        } else if (n < 0) {
+            int e = lb_sock_last_error();
+            if (lb_sock_err_interrupted(e)) continue;
+            if (lb_sock_err_would_block(e)) return true;
+            return false;
         } else {
             return false;
         }
@@ -2425,7 +2838,7 @@ static void ws_deliver_message(RuntimeCtx* ctx, WsConn* ws, const std::string& m
 }
 
 static void ws_queue_frame(WsConn* ws, uint8_t opcode, const char* data, size_t len) {
-    if (ws->fd < 0) return;
+    if (!lb_sock_valid(ws->fd)) return;
     std::string req;
     req.reserve(6 + len);
     req.push_back(static_cast<char>(opcode));
@@ -2439,8 +2852,8 @@ static void ws_queue_frame(WsConn* ws, uint8_t opcode, const char* data, size_t 
         ws->tx_buf.append(frame);
         if (ws->tcp_connected) {
             if (!lb_sock_flush(ws->fd, ws->tx_buf)) {
-                close(ws->fd);
-                ws->fd = -1;
+                lb_sock_close(ws->fd);
+                ws->fd = kLbInvalidSock;
                 ws->closed = true;
             }
         }
@@ -2449,9 +2862,9 @@ static void ws_queue_frame(WsConn* ws, uint8_t opcode, const char* data, size_t 
 
 static void ws_mark_closed(RuntimeCtx* ctx, WsConn* ws) {
     ws->closed = true;
-    if (ws->fd >= 0 && ws->tx_buf.empty()) {
-        close(ws->fd);
-        ws->fd = -1;
+    if (lb_sock_valid(ws->fd) && ws->tx_buf.empty()) {
+        lb_sock_close(ws->fd);
+        ws->fd = kLbInvalidSock;
     }
     ws_wake_all_nil(ctx, ws);
 }
@@ -2524,7 +2937,7 @@ static int l_ws_send(lua_State* L) {
     auto* ctx = get_ctx(L);
     uint64_t ws_id = static_cast<uint64_t>(lua_tonumber(L, lua_upvalueindex(1)));
     WsConn* ws = ctx ? find_ws_conn(ctx, ws_id) : nullptr;
-    if (!ws || ws->closed || ws->fd < 0) {
+    if (!ws || ws->closed || !lb_sock_valid(ws->fd)) {
         luaL_error(L, "WebSocket is closed");
     }
     ctx->had_side_effect = true;
@@ -2655,7 +3068,7 @@ static int l_http_finish(lua_State* L) {
     auto* ctx = get_ctx(L);
     uint64_t conn_id = static_cast<uint64_t>(lua_tonumber(L, lua_upvalueindex(1)));
     HttpConn* conn = ctx ? find_http_conn(ctx, conn_id) : nullptr;
-    if (!conn || conn->fd < 0) return 0;
+    if (!conn || !lb_sock_valid(conn->fd)) return 0;
 
     bool ok = lua_toboolean(L, 1) != 0;
     uint16_t status = 200;
@@ -2709,11 +3122,11 @@ static int l_http_finish(lua_State* L) {
     conn->tx_buf.append(format_http_response_blood(status, headers, body));
     conn->close_after_tx = true;
     if (!lb_sock_flush(conn->fd, conn->tx_buf)) {
-        close(conn->fd);
-        conn->fd = -1;
+        lb_sock_close(conn->fd);
+        conn->fd = kLbInvalidSock;
     } else if (conn->close_after_tx && conn->tx_buf.empty()) {
-        close(conn->fd);
-        conn->fd = -1;
+        lb_sock_close(conn->fd);
+        conn->fd = kLbInvalidSock;
     }
     return 0;
 }
@@ -2724,9 +3137,9 @@ static int l_server_stop(lua_State* L) {
     HttpServer* s = ctx ? find_server(ctx, sid) : nullptr;
     if (s && !s->stopped) {
         s->stopped = true;
-        if (s->listen_fd >= 0) {
-            close(s->listen_fd);
-            s->listen_fd = -1;
+        if (lb_sock_valid(s->listen_fd)) {
+            lb_sock_close(s->listen_fd);
+            s->listen_fd = kLbInvalidSock;
         }
     }
     return 0;
@@ -2806,29 +3219,35 @@ static int l_net_serve(lua_State* L) {
         luaL_error(L, "Invalid bind address for net.serve: %s", address.c_str());
     }
 
-    int lfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (lfd < 0) {
+    lb_sock_init();
+    lb_sock_t lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (!lb_sock_valid(lfd)) {
+        int e = lb_sock_last_error();
         if (req_ref != LUA_NOREF) lua_unref(L, req_ref);
         if (ws_ref != LUA_NOREF) lua_unref(L, ws_ref);
-        luaL_error(L, "net.serve socket() failed: %s", strerror(errno));
+        luaL_error(L, "net.serve socket() failed: %s", lb_sock_strerror(e).c_str());
     }
     int one = 1;
+#if defined(_WIN32)
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&one), sizeof(one));
+#else
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#endif
     lb_set_cloexec(lfd);
     lb_set_nonblocking(lfd);
     if (bind(lfd, reinterpret_cast<struct sockaddr*>(&sin), sizeof(sin)) != 0) {
-        int e = errno;
-        close(lfd);
+        int e = lb_sock_last_error();
+        lb_sock_close(lfd);
         if (req_ref != LUA_NOREF) lua_unref(L, req_ref);
         if (ws_ref != LUA_NOREF) lua_unref(L, ws_ref);
-        luaL_error(L, "net.serve bind(%s:%d) failed: %s", address.c_str(), port_in, strerror(e));
+        luaL_error(L, "net.serve bind(%s:%d) failed: %s", address.c_str(), port_in, lb_sock_strerror(e).c_str());
     }
     if (listen(lfd, 128) != 0) {
-        int e = errno;
-        close(lfd);
+        int e = lb_sock_last_error();
+        lb_sock_close(lfd);
         if (req_ref != LUA_NOREF) lua_unref(L, req_ref);
         if (ws_ref != LUA_NOREF) lua_unref(L, ws_ref);
-        luaL_error(L, "net.serve listen() failed: %s", strerror(e));
+        luaL_error(L, "net.serve listen() failed: %s", lb_sock_strerror(e).c_str());
     }
 
     struct sockaddr_in bound;
@@ -2887,7 +3306,8 @@ static int l_net_serve(lua_State* L) {
     return 1;
 }
 
-static int lb_connect_nonblocking_tcp(const std::string& host, uint16_t port, bool& out_connected) {
+static lb_sock_t lb_connect_nonblocking_tcp(const std::string& host, uint16_t port, bool& out_connected) {
+    lb_sock_init();
     out_connected = false;
     char port_buf[16];
     snprintf(port_buf, sizeof(port_buf), "%u", static_cast<unsigned>(port));
@@ -2897,27 +3317,27 @@ static int lb_connect_nonblocking_tcp(const std::string& host, uint16_t port, bo
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo* res = nullptr;
     if (getaddrinfo(host.c_str(), port_buf, &hints, &res) != 0 || !res) {
-        return -1;
+        return kLbInvalidSock;
     }
-    int chosen = -1;
+    lb_sock_t chosen = kLbInvalidSock;
     for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
-        int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) continue;
+        lb_sock_t fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (!lb_sock_valid(fd)) continue;
         lb_set_cloexec(fd);
         lb_set_nosigpipe(fd);
         lb_set_nonblocking(fd);
-        int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        int rc = connect(fd, ai->ai_addr, static_cast<int>(ai->ai_addrlen));
         if (rc == 0) {
             chosen = fd;
             out_connected = true;
             break;
         }
-        if (errno == EINPROGRESS) {
+        if (lb_sock_err_in_progress(lb_sock_last_error())) {
             chosen = fd;
             out_connected = false;
             break;
         }
-        close(fd);
+        lb_sock_close(fd);
     }
     freeaddrinfo(res);
     return chosen;
@@ -2961,8 +3381,8 @@ static int l_net_socket(lua_State* L) {
     }
 
     bool connected = false;
-    int fd = lb_connect_nonblocking_tcp(host, port, connected);
-    if (fd < 0) {
+    lb_sock_t fd = lb_connect_nonblocking_tcp(host, port, connected);
+    if (!lb_sock_valid(fd)) {
         luaL_error(L, "net.socket failed to connect to %s:%u", host.c_str(), static_cast<unsigned>(port));
     }
 
@@ -2989,8 +3409,8 @@ static int l_net_socket(lua_State* L) {
 
     if (connected) {
         if (!lb_sock_flush(ws->fd, ws->tx_buf)) {
-            close(ws->fd);
-            ws->fd = -1;
+            lb_sock_close(ws->fd);
+            ws->fd = kLbInvalidSock;
             luaL_error(L, "net.socket failed to send WebSocket handshake");
         }
     }
@@ -3098,8 +3518,8 @@ static int l_net_request(lua_State* L) {
                 raw_req += body_str;
 
                 bool connected = false;
-                int fd = lb_connect_nonblocking_tcp(host, port, connected);
-                if (fd < 0) {
+                lb_sock_t fd = lb_connect_nonblocking_tcp(host, port, connected);
+                if (!lb_sock_valid(fd)) {
                     luaL_error(L, "Network request failed (loopback connect)");
                 }
                 auto lr = std::make_unique<LoopbackHttpReq>();
@@ -3109,9 +3529,9 @@ static int l_net_request(lua_State* L) {
                 lr->req_bytes = std::move(raw_req);
                 if (connected) {
                     while (lr->sent < lr->req_bytes.size()) {
-                        ssize_t n = lb_sock_send(fd, lr->req_bytes.data() + lr->sent, lr->req_bytes.size() - lr->sent);
+                        lb_ssize_t n = lb_sock_send(fd, lr->req_bytes.data() + lr->sent, lr->req_bytes.size() - lr->sent);
                         if (n > 0) lr->sent += static_cast<size_t>(n);
-                        else if (n < 0 && errno == EINTR) continue;
+                        else if (n < 0 && lb_sock_err_interrupted(lb_sock_last_error())) continue;
                         else break;
                     }
                 }
@@ -3420,35 +3840,46 @@ static void push_loopback_http_response(lua_State* co, const std::string& raw, b
 
 static bool has_active_net(RuntimeCtx* ctx) {
     for (const auto& s : ctx->servers) {
-        if (!s->stopped && s->listen_fd >= 0) return true;
+        if (!s->stopped && lb_sock_valid(s->listen_fd)) return true;
     }
     if (!ctx->loopback_reqs.empty()) return true;
     for (const auto& w : ctx->ws_conns) {
-        if (w->has_connect_waiter || !w->waiters.empty() || (w->fd >= 0 && !w->tx_buf.empty())) return true;
+        if (w->has_connect_waiter || !w->waiters.empty() || (lb_sock_valid(w->fd) && !w->tx_buf.empty())) return true;
     }
     for (const auto& c : ctx->http_conns) {
-        if (c->handling || (c->fd >= 0 && !c->tx_buf.empty())) return true;
+        if (c->handling || (lb_sock_valid(c->fd) && !c->tx_buf.empty())) return true;
     }
     return false;
 }
 
 static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
     lua_State* L = ctx->main_L;
-    std::vector<struct pollfd> pfds;
+    std::vector<lb_pollfd> pfds;
     enum PollKind { PK_SERVER, PK_HTTP, PK_WS, PK_LOOPBACK };
     struct PollEntry { PollKind kind; size_t idx; };
     std::vector<PollEntry> entries;
 
+    auto sock_get_error = [](lb_sock_t s) -> int {
+        int err = 0;
+        socklen_t elen = sizeof(err);
+#if defined(_WIN32)
+        getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&err), &elen);
+#else
+        getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &elen);
+#endif
+        return err;
+    };
+
     for (size_t i = 0; i < ctx->servers.size(); ++i) {
         auto& s = ctx->servers[i];
-        if (!s->stopped && s->listen_fd >= 0) {
+        if (!s->stopped && lb_sock_valid(s->listen_fd)) {
             pfds.push_back({ s->listen_fd, POLLIN, 0 });
             entries.push_back({ PK_SERVER, i });
         }
     }
     for (size_t i = 0; i < ctx->http_conns.size(); ++i) {
         auto& c = ctx->http_conns[i];
-        if (c->fd < 0) continue;
+        if (!lb_sock_valid(c->fd)) continue;
         short ev = 0;
         if (!c->handling && !c->close_after_tx) ev |= POLLIN;
         if (!c->tx_buf.empty()) ev |= POLLOUT;
@@ -3459,7 +3890,7 @@ static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
     }
     for (size_t i = 0; i < ctx->ws_conns.size(); ++i) {
         auto& w = ctx->ws_conns[i];
-        if (w->fd < 0) continue;
+        if (!lb_sock_valid(w->fd)) continue;
         short ev = 0;
         if (!w->tcp_connected || !w->tx_buf.empty()) ev |= POLLOUT;
         if (w->tcp_connected && !w->closed) ev |= POLLIN;
@@ -3470,7 +3901,7 @@ static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
     }
     for (size_t i = 0; i < ctx->loopback_reqs.size(); ++i) {
         auto& r = ctx->loopback_reqs[i];
-        if (r->fd < 0) continue;
+        if (!lb_sock_valid(r->fd)) continue;
         short ev = 0;
         if (!r->tcp_connected || r->sent < r->req_bytes.size()) ev |= POLLOUT;
         else ev |= POLLIN;
@@ -3485,7 +3916,7 @@ static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
         return;
     }
 
-    int prc = ::poll(pfds.data(), pfds.size(), timeout_ms);
+    int prc = lb_sock_poll(pfds.data(), pfds.size(), timeout_ms);
     if (prc <= 0) return;
 
     // 1. Accept new connections on active listeners
@@ -3493,9 +3924,9 @@ static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
         if (entries[pi].kind != PK_SERVER) continue;
         if (!(pfds[pi].revents & POLLIN)) continue;
         HttpServer* srv = ctx->servers[entries[pi].idx].get();
-        while (!srv->stopped && srv->listen_fd >= 0) {
-            int cfd = accept(srv->listen_fd, nullptr, nullptr);
-            if (cfd < 0) break;
+        while (!srv->stopped && lb_sock_valid(srv->listen_fd)) {
+            lb_sock_t cfd = accept(srv->listen_fd, nullptr, nullptr);
+            if (!lb_sock_valid(cfd)) break;
             lb_set_cloexec(cfd);
             lb_set_nosigpipe(cfd);
             lb_set_nonblocking(cfd);
@@ -3513,51 +3944,50 @@ static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
         if (entries[pi].kind != PK_HTTP) continue;
         HttpConn* c = ctx->http_conns[entries[pi].idx].get();
         short re = pfds[pi].revents;
-        if (c->fd >= 0 && (re & POLLOUT) && !c->tx_buf.empty()) {
+        if (lb_sock_valid(c->fd) && (re & POLLOUT) && !c->tx_buf.empty()) {
             if (!lb_sock_flush(c->fd, c->tx_buf)) {
-                close(c->fd);
-                c->fd = -1;
+                lb_sock_close(c->fd);
+                c->fd = kLbInvalidSock;
             } else if (c->close_after_tx && c->tx_buf.empty()) {
-                close(c->fd);
-                c->fd = -1;
+                lb_sock_close(c->fd);
+                c->fd = kLbInvalidSock;
             }
         }
-        if (c->fd >= 0 && (re & (POLLIN | POLLHUP | POLLERR)) && !c->handling && !c->close_after_tx) {
-            while (c->fd >= 0) {
-                ssize_t n = recv(c->fd, buf, sizeof(buf), 0);
+        if (lb_sock_valid(c->fd) && (re & (POLLIN | POLLHUP | POLLERR)) && !c->handling && !c->close_after_tx) {
+            while (lb_sock_valid(c->fd)) {
+                lb_ssize_t n = lb_sock_recv(c->fd, buf, sizeof(buf));
                 if (n > 0) {
                     c->rx_buf.append(buf, static_cast<size_t>(n));
                 } else if (n == 0) {
-                    close(c->fd);
-                    c->fd = -1;
-                    break;
-                } else if (errno == EINTR) {
-                    continue;
-                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    lb_sock_close(c->fd);
+                    c->fd = kLbInvalidSock;
                     break;
                 } else {
-                    close(c->fd);
-                    c->fd = -1;
+                    int e = lb_sock_last_error();
+                    if (lb_sock_err_interrupted(e)) continue;
+                    if (lb_sock_err_would_block(e)) break;
+                    lb_sock_close(c->fd);
+                    c->fd = kLbInvalidSock;
                     break;
                 }
             }
-            if (c->fd >= 0 && !c->rx_buf.empty()) {
+            if (lb_sock_valid(c->fd) && !c->rx_buf.empty()) {
                 std::string wire;
                 if (host_call_str(LB_OP_NET_HTTP_PARSE, c->rx_buf, wire) != 0) {
                     std::vector<std::pair<std::string, std::string>> h;
                     c->tx_buf.append(format_http_response_blood(400, h, "Bad Request"));
                     c->close_after_tx = true;
                     if (!lb_sock_flush(c->fd, c->tx_buf) || c->tx_buf.empty()) {
-                        close(c->fd);
-                        c->fd = -1;
+                        lb_sock_close(c->fd);
+                        c->fd = kLbInvalidSock;
                     }
                     continue;
                 }
                 if (!wire.empty() && static_cast<uint8_t>(wire[0]) == 1) {
                     HttpServer* srv = find_server(ctx, c->server_id);
                     if (!srv || srv->stopped) {
-                        close(c->fd);
-                        c->fd = -1;
+                        lb_sock_close(c->fd);
+                        c->fd = kLbInvalidSock;
                         continue;
                     }
                     lua_State* co = lua_newthread(L);
@@ -3569,8 +3999,8 @@ static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
                     uint32_t consumed = 0;
                     if (!push_parsed_http_req_table(co, wire, is_ws, ws_key, keep_alive, consumed)) {
                         lua_unref(L, coref);
-                        close(c->fd);
-                        c->fd = -1;
+                        lb_sock_close(c->fd);
+                        c->fd = kLbInvalidSock;
                         continue;
                     }
                     c->rx_buf.erase(0, consumed);
@@ -3594,7 +4024,7 @@ static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
                         ws->handshake_done = true;
                         ws->rx_buf = std::move(c->rx_buf);
                         ws->tx_buf = std::move(resp101);
-                        c->fd = -1; // ownership moved to WsConn
+                        c->fd = kLbInvalidSock; // ownership moved to WsConn
 
                         lb_sock_flush(ws->fd, ws->tx_buf);
                         WsConn* wsp = ws.get();
@@ -3631,8 +4061,8 @@ static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
                         c->tx_buf.append(format_http_response_blood(st, h, is_ws ? "Upgrade Required" : "Not Found"));
                         c->close_after_tx = true;
                         if (!lb_sock_flush(c->fd, c->tx_buf) || c->tx_buf.empty()) {
-                            close(c->fd);
-                            c->fd = -1;
+                            lb_sock_close(c->fd);
+                            c->fd = kLbInvalidSock;
                         }
                     }
                 }
@@ -3645,13 +4075,11 @@ static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
         if (entries[pi].kind != PK_WS) continue;
         WsConn* w = ctx->ws_conns[entries[pi].idx].get();
         short re = pfds[pi].revents;
-        if (w->fd >= 0 && !w->tcp_connected && (re & (POLLOUT | POLLERR | POLLHUP))) {
-            int err = 0;
-            socklen_t elen = sizeof(err);
-            getsockopt(w->fd, SOL_SOCKET, SO_ERROR, &err, &elen);
+        if (lb_sock_valid(w->fd) && !w->tcp_connected && (re & (POLLOUT | POLLERR | POLLHUP))) {
+            int err = sock_get_error(w->fd);
             if (err != 0) {
-                close(w->fd);
-                w->fd = -1;
+                lb_sock_close(w->fd);
+                w->fd = kLbInvalidSock;
                 w->closed = true;
                 if (w->has_connect_waiter) {
                     w->has_connect_waiter = false;
@@ -3663,24 +4091,24 @@ static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
             }
             w->tcp_connected = true;
             lb_sock_flush(w->fd, w->tx_buf);
-        } else if (w->fd >= 0 && (re & POLLOUT) && !w->tx_buf.empty()) {
+        } else if (lb_sock_valid(w->fd) && (re & POLLOUT) && !w->tx_buf.empty()) {
             if (!lb_sock_flush(w->fd, w->tx_buf)) {
-                close(w->fd);
-                w->fd = -1;
+                lb_sock_close(w->fd);
+                w->fd = kLbInvalidSock;
                 ws_mark_closed(ctx, w);
             } else if (w->closed && w->tx_buf.empty()) {
-                close(w->fd);
-                w->fd = -1;
+                lb_sock_close(w->fd);
+                w->fd = kLbInvalidSock;
             }
         }
-        if (w->fd >= 0 && w->tcp_connected && (re & (POLLIN | POLLHUP | POLLERR))) {
-            while (w->fd >= 0) {
-                ssize_t n = recv(w->fd, buf, sizeof(buf), 0);
+        if (lb_sock_valid(w->fd) && w->tcp_connected && (re & (POLLIN | POLLHUP | POLLERR))) {
+            while (lb_sock_valid(w->fd)) {
+                lb_ssize_t n = lb_sock_recv(w->fd, buf, sizeof(buf));
                 if (n > 0) {
                     w->rx_buf.append(buf, static_cast<size_t>(n));
                 } else if (n == 0) {
-                    close(w->fd);
-                    w->fd = -1;
+                    lb_sock_close(w->fd);
+                    w->fd = kLbInvalidSock;
                     if (w->handshake_done && !w->rx_buf.empty()) {
                         ws_pump_rx(ctx, w);
                     }
@@ -3692,13 +4120,12 @@ static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
                         ctx->deferred.push_back(w->connect_waiter);
                     }
                     break;
-                } else if (errno == EINTR) {
-                    continue;
-                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    break;
                 } else {
-                    close(w->fd);
-                    w->fd = -1;
+                    int e = lb_sock_last_error();
+                    if (lb_sock_err_interrupted(e)) continue;
+                    if (lb_sock_err_would_block(e)) break;
+                    lb_sock_close(w->fd);
+                    w->fd = kLbInvalidSock;
                     ws_mark_closed(ctx, w);
                     break;
                 }
@@ -3722,7 +4149,7 @@ static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
                         }
                         ws_pump_rx(ctx, w);
                     } else {
-                        if (w->fd >= 0) { close(w->fd); w->fd = -1; }
+                        if (lb_sock_valid(w->fd)) { lb_sock_close(w->fd); w->fd = kLbInvalidSock; }
                         ws_mark_closed(ctx, w);
                         if (w->has_connect_waiter) {
                             w->has_connect_waiter = false;
@@ -3743,13 +4170,11 @@ static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
         if (entries[pi].kind != PK_LOOPBACK) continue;
         LoopbackHttpReq* r = ctx->loopback_reqs[entries[pi].idx].get();
         short re = pfds[pi].revents;
-        if (r->fd >= 0 && !r->tcp_connected && (re & (POLLOUT | POLLERR | POLLHUP))) {
-            int err = 0;
-            socklen_t elen = sizeof(err);
-            getsockopt(r->fd, SOL_SOCKET, SO_ERROR, &err, &elen);
+        if (lb_sock_valid(r->fd) && !r->tcp_connected && (re & (POLLOUT | POLLERR | POLLHUP))) {
+            int err = sock_get_error(r->fd);
             if (err != 0) {
-                close(r->fd);
-                r->fd = -1;
+                lb_sock_close(r->fd);
+                r->fd = kLbInvalidSock;
                 push_loopback_http_response(r->waiter.co, "", r->is_head);
                 r->waiter.nargs = 1;
                 ctx->deferred.push_back(r->waiter);
@@ -3757,15 +4182,16 @@ static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
             }
             r->tcp_connected = true;
         }
-        if (r->fd >= 0 && r->tcp_connected && r->sent < r->req_bytes.size() && (re & POLLOUT)) {
+        if (lb_sock_valid(r->fd) && r->tcp_connected && r->sent < r->req_bytes.size() && (re & POLLOUT)) {
             while (r->sent < r->req_bytes.size()) {
-                ssize_t n = lb_sock_send(r->fd, r->req_bytes.data() + r->sent, r->req_bytes.size() - r->sent);
+                lb_ssize_t n = lb_sock_send(r->fd, r->req_bytes.data() + r->sent, r->req_bytes.size() - r->sent);
                 if (n > 0) r->sent += static_cast<size_t>(n);
-                else if (n < 0 && errno == EINTR) continue;
-                else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
                 else {
-                    close(r->fd);
-                    r->fd = -1;
+                    int e = lb_sock_last_error();
+                    if (n < 0 && lb_sock_err_interrupted(e)) continue;
+                    if (n < 0 && lb_sock_err_would_block(e)) break;
+                    lb_sock_close(r->fd);
+                    r->fd = kLbInvalidSock;
                     push_loopback_http_response(r->waiter.co, r->rx_buf, r->is_head);
                     r->waiter.nargs = 1;
                     ctx->deferred.push_back(r->waiter);
@@ -3773,25 +4199,24 @@ static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
                 }
             }
         }
-        if (r->fd >= 0 && r->tcp_connected && r->sent >= r->req_bytes.size() && (re & (POLLIN | POLLHUP | POLLERR))) {
-            while (r->fd >= 0) {
-                ssize_t n = recv(r->fd, buf, sizeof(buf), 0);
+        if (lb_sock_valid(r->fd) && r->tcp_connected && r->sent >= r->req_bytes.size() && (re & (POLLIN | POLLHUP | POLLERR))) {
+            while (lb_sock_valid(r->fd)) {
+                lb_ssize_t n = lb_sock_recv(r->fd, buf, sizeof(buf));
                 if (n > 0) {
                     r->rx_buf.append(buf, static_cast<size_t>(n));
                 } else if (n == 0) {
-                    close(r->fd);
-                    r->fd = -1;
+                    lb_sock_close(r->fd);
+                    r->fd = kLbInvalidSock;
                     push_loopback_http_response(r->waiter.co, r->rx_buf, r->is_head);
                     r->waiter.nargs = 1;
                     ctx->deferred.push_back(r->waiter);
                     break;
-                } else if (errno == EINTR) {
-                    continue;
-                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                    break;
                 } else {
-                    close(r->fd);
-                    r->fd = -1;
+                    int e = lb_sock_last_error();
+                    if (lb_sock_err_interrupted(e)) continue;
+                    if (lb_sock_err_would_block(e)) break;
+                    lb_sock_close(r->fd);
+                    r->fd = kLbInvalidSock;
                     push_loopback_http_response(r->waiter.co, r->rx_buf, r->is_head);
                     r->waiter.nargs = 1;
                     ctx->deferred.push_back(r->waiter);
@@ -3804,12 +4229,12 @@ static void poll_net(RuntimeCtx* ctx, int timeout_ms) {
     // Reap completed http_conns and loopback_reqs
     ctx->http_conns.erase(
         std::remove_if(ctx->http_conns.begin(), ctx->http_conns.end(),
-            [](const std::unique_ptr<HttpConn>& c) { return c->fd < 0 && !c->handling; }),
+            [](const std::unique_ptr<HttpConn>& c) { return !lb_sock_valid(c->fd) && !c->handling; }),
         ctx->http_conns.end()
     );
     ctx->loopback_reqs.erase(
         std::remove_if(ctx->loopback_reqs.begin(), ctx->loopback_reqs.end(),
-            [](const std::unique_ptr<LoopbackHttpReq>& r) { return r->fd < 0; }),
+            [](const std::unique_ptr<LoopbackHttpReq>& r) { return !lb_sock_valid(r->fd); }),
         ctx->loopback_reqs.end()
     );
 }
@@ -4241,16 +4666,36 @@ int32_t lb_execv(
         args.emplace_back(ap.data() + off, alen);
         off += alen;
     }
+    fflush(stdout);
+    fflush(stderr);
+#if defined(_WIN32)
+    std::string cmdline;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i > 0) cmdline.push_back(' ');
+        cmdline += lb_win_quote_arg(args[i]);
+    }
+    STARTUPINFOA si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessA(bin.c_str(), &cmdline[0], nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        return 127;
+    }
+    CloseHandle(pi.hThread);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 127;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    std::exit(static_cast<int>(exit_code));
+#else
     std::vector<char*> cargv;
     cargv.reserve(args.size() + 1);
     for (auto& a : args) {
         cargv.push_back(const_cast<char*>(a.c_str()));
     }
     cargv.push_back(nullptr);
-    fflush(stdout);
-    fflush(stderr);
     execv(bin.c_str(), cargv.data());
     return 127;
+#endif
 }
 
 } // extern "C"

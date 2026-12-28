@@ -36,6 +36,30 @@ pub fn fallback_ledger_path() -> Option<str> needs { std.sys.Env } {
         }
         .None => {}
     }
+    match std.sys.Env.var("LOCALAPPDATA") {
+        .Some(local) => {
+            if !local.is_empty() {
+                return .Some(std.path.join(local, "lune-blood/fallbacks.jsonl"))
+            }
+        }
+        .None => {}
+    }
+    match std.sys.Env.var("USERPROFILE") {
+        .Some(profile) => {
+            if !profile.is_empty() {
+                return .Some(std.path.join(profile, ".cache/lune-blood/fallbacks.jsonl"))
+            }
+        }
+        .None => {}
+    }
+    match std.sys.Env.var("TEMP") {
+        .Some(tmp) => {
+            if !tmp.is_empty() {
+                return .Some(std.path.join(tmp, "lune-blood-cache/fallbacks.jsonl"))
+            }
+        }
+        .None => {}
+    }
     .Some("/tmp/lune-blood-cache/fallbacks.jsonl")
 }
 
