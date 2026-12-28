@@ -82,7 +82,11 @@ test "require scan tolerates multibyte characters inside keyword probes" {
     assert source_needs_upstream_reason(src, false) == .Some("builtin '@lune/missing' requires upstream lune")
     assert source_needs_upstream_reason("local r = require('@lune/roblox')\nr.deserializePlace(buf)", true) == .None
     assert source_needs_upstream_reason("local r = require('@lune/roblox')\nr.deserializeModel(buf)", true) == .None
-    assert source_needs_upstream_reason("r.serializePlace(dm)", true) == .Some("binary roblox place serialization requires upstream lune")
+    assert source_needs_upstream_reason("r.serializePlace(dm)", true) == .None
+    assert source_needs_upstream_reason("r.serializeModel({ p })", true) == .None
+    assert source_needs_upstream_reason("process.create('echo', { 'hi' })", true) == .None
+    assert source_needs_upstream_reason("net.serve(8080, fn)", true) == .Some("net.serve requires upstream lune")
+    assert source_needs_upstream_reason("net.socket('ws://x')", true) == .Some("net.socket requires upstream lune")
 }
 
 priv fn test_push_chunk(mut out: std.bytes.Bytes, tag: str, payload: [u8], compress_zstd: bool) {
@@ -134,6 +138,114 @@ test "lz4 block decompression handles literals and overlapping matches" {
     let rle: [u8; 4] = [0x15u8, 65u8, 1u8, 0u8]
     let out2 = lz4_block_decompress(rle, 10u64)?
     assert std.text.from_utf8_slice(out2)? == "AAAAAAAAAA"
+}
+
+test "lz4 block compress and decompress roundtrip" {
+    let empty: [u8; 0] = []
+    let ec = lz4_block_compress(empty)
+    assert lz4_block_decompress(ec, 0u64)?.len() == 0u64
+
+    let tiny = "hello"
+    let tc = lz4_block_compress(tiny)
+    assert std.text.from_utf8_slice(lz4_block_decompress(tc, 5u64)?)? == tiny
+
+    let rep = std.bytes.Bytes.with_capacity(512u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        rep.push_str("ABCDEFGHIJKLMNOP")
+        i = i + 1u64
+    }
+    let rc = lz4_block_compress(rep.view_of())
+    assert rc.len() < rep.len()
+    let back = lz4_block_decompress(rc, rep.len())?
+    assert back.len() == rep.len()
+    assert std.text.from_utf8_slice(back)? == std.text.from_utf8_slice(rep.view_of())?
+
+    let mixed = "header-1234567890-header-1234567890-tail-XYZ"
+    let mc = lz4_block_compress(mixed)
+    assert std.text.from_utf8_slice(lz4_block_decompress(mc, mixed.len())?)? == mixed
+}
+
+test "rbxl binary writer roundtrip raw zstd lz4" {
+    // Build an RBXB v1 request: [is_place=1, RBXB...]
+    // Strings: 0:"ReplicatedStorage", 1:"Part", 2:"Floor", 3:"Size", 4:"Color",
+    //          5:"CFrame", 6:"Anchored", 7:"RootPriority", 8:"Transparency",
+    //          9:"solid", 10:"ground", 11:"flag", 12:"label", 13:"Folder", 14:"Notes"
+    let strs = [
+        "ReplicatedStorage", "Part", "Floor", "Size", "Color",
+        "CFrame", "Anchored", "RootPriority", "Transparency",
+        "solid", "ground", "flag", "label", "Folder", "Notes",
+    ]
+    let req = std.bytes.Bytes.with_capacity(1024u64)
+    req.push_byte(1u8) // is_place = true
+    req.push_str("RBXB")
+    req.push_u32_le(1u32) // version
+    req.push_u32_le(strs.len().to_u32())
+    req.push_u32_le(3u32) // inst_count: RS(0), Folder(1), Part(2)
+    req.push_u32_le(5u32) // prop_count: Size, Color, CFrame, Anchored, RootPriority
+    req.push_u32_le(2u32) // attr_count: flag, label
+    req.push_u32_le(2u32) // tag_count: solid, ground
+
+    for s in strs {
+        req.push_u32_le(s.len().to_u32())
+        req.push_str(s)
+    }
+
+    // Instance 0: ReplicatedStorage (parent -1)
+    req.push_u32_le(0u32); req.push_u32_le((-1i32).to_u32()); req.push_u32_le(0u32); req.push_u32_le(0u32)
+    // Instance 1: Folder "Notes" (parent 0)
+    req.push_u32_le(1u32); req.push_u32_le(0u32); req.push_u32_le(13u32); req.push_u32_le(14u32)
+    // Instance 2: Part "Floor" (parent 0)
+    req.push_u32_le(2u32); req.push_u32_le(0u32); req.push_u32_le(1u32); req.push_u32_le(2u32)
+
+    // Props on Part (inst_idx = 2)
+    req.push_u32_le(2u32); req.push_u32_le(3u32); req.push_byte(VAL_VEC3)
+    req.push_u32_le(std.f32.to_bits(10.0f32))
+    req.push_u32_le(std.f32.to_bits(2.0f32))
+    req.push_u32_le(std.f32.to_bits(12.0f32))
+
+    req.push_u32_le(2u32); req.push_u32_le(4u32); req.push_byte(VAL_COLOR3)
+    req.push_u32_le(std.f32.to_bits(1.0f32))
+    req.push_u32_le(std.f32.to_bits(0.0f32))
+    req.push_u32_le(std.f32.to_bits(0.5f32))
+
+    req.push_u32_le(2u32); req.push_u32_le(5u32); req.push_byte(VAL_CFRAME)
+    req.push_u32_le(std.f32.to_bits(5.0f32))
+    req.push_u32_le(std.f32.to_bits(6.0f32))
+    req.push_u32_le(std.f32.to_bits(7.0f32))
+    // Identity 3x3
+    req.push_u32_le(std.f32.to_bits(1.0f32)); req.push_u32_le(0u32); req.push_u32_le(0u32)
+    req.push_u32_le(0u32); req.push_u32_le(std.f32.to_bits(1.0f32)); req.push_u32_le(0u32)
+    req.push_u32_le(0u32); req.push_u32_le(0u32); req.push_u32_le(std.f32.to_bits(1.0f32))
+
+    req.push_u32_le(2u32); req.push_u32_le(6u32); req.push_byte(VAL_BOOL)
+    req.push_byte(1u8)
+
+    req.push_u32_le(2u32); req.push_u32_le(7u32); req.push_byte(VAL_I32)
+    req.push_u32_le(7u32)
+
+    // Attrs on Part (inst_idx = 2)
+    req.push_u32_le(2u32); req.push_u32_le(11u32); req.push_byte(VAL_BOOL)
+    req.push_byte(1u8)
+    req.push_u32_le(2u32); req.push_u32_le(12u32); req.push_byte(VAL_STR_RAW)
+    req.push_u32_le(5u32)
+    req.push_str("hello")
+
+    // Tags on Part (inst_idx = 2)
+    req.push_u32_le(2u32); req.push_u32_le(9u32)
+    req.push_u32_le(2u32); req.push_u32_le(10u32)
+
+    let modes: [u8; 3] = [RW_COMPRESS_RAW, RW_COMPRESS_ZSTD, RW_COMPRESS_LZ4]
+    for mode in modes {
+        let bin = rbxl_serialize_binary_with_mode(req.view_of(), mode)?
+        assert bin.len() > 32u64
+        let wire = rbxl_deserialize_binary(bin)?
+        assert wire[0] == 82u8 && wire[1] == 66u8 && wire[2] == 88u8 && wire[3] == 66u8
+        assert wire[12] == 3u8 // inst_count
+        assert wire[16] == 5u8 // prop_count
+        assert wire[20] == 2u8 // attr_count
+        assert wire[24] == 2u8 // tag_count
+    }
 }
 
 test "rbxl binary parser handles zstd chunks inst prop prnt sstr attrs tags" {

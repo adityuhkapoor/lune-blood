@@ -10,7 +10,7 @@
 // with native-speed Luau CodeGen JIT compilation (so Vector3/CFrame/Instance
 // math & methods compile straight to native ARM64/x86-64 machine code!).
 static const char* kRobloxModuleSource = R"LUAU(
-local _deserializeBinary = ...
+local _deserializeBinary, _serializeBinary = ...
 local roblox = {}
 
 -- ---------------------------------------------------------------------------
@@ -1160,6 +1160,9 @@ end
 
 function roblox.serializePlace(dm, asXml: boolean?)
 	if not asXml then
+		if _serializeBinary then
+			return _serializeBinary(rawget(dm, "_children"), true)
+		end
 		if __lb_trigger_fallback then __lb_trigger_fallback("roblox.serializePlace binary") end
 	end
 	local buf = { '<roblox version="4">' }
@@ -1172,6 +1175,9 @@ end
 
 function roblox.serializeModel(instances, asXml: boolean?)
 	if not asXml then
+		if _serializeBinary then
+			return _serializeBinary(instances, false)
+		end
 		if __lb_trigger_fallback then __lb_trigger_fallback("roblox.serializeModel binary") end
 	end
 	local buf = { '<roblox version="4">' }
@@ -1314,6 +1320,7 @@ int lb_open_roblox(lua_State* L) {
         return 0;
     }
     lua_pushcfunction(L, lb_rbxl_deserialize_lua, "__lb_rbxl_deserialize");
-    lua_call(L, 1, 1);
+    lua_pushcfunction(L, lb_rbxl_serialize_lua, "__lb_rbxl_serialize");
+    lua_call(L, 2, 1);
     return 1;
 }

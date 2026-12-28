@@ -77,14 +77,14 @@ if ! grep -q "intentional_boom" "$TMP_DIR/err_err.txt"; then
 fi
 echo "PASS file flush on uncaught runtime error (rc=$RC_ERR)"
 
-# 4. Refused fallback after side effect (fs.writeFile -> dynamic process.create)
+# 4. Refused fallback after side effect (fs.writeFile -> dynamic net.serve)
 cat > "$TMP_DIR/refused_test.luau" <<EOF
 local fs = require("@lune/fs")
-local process = require("@lune/process")
+local net = require("@lune/net")
 print("before refused fallback")
 fs.writeFile("$TMP_DIR/touched.txt", "x")
-local k = "cre" .. "ate"
-process[k]("echo", { "hi" })
+local k = "ser" .. "ve"
+net[k](0, function() return "ok" end)
 EOF
 set +e
 "$BIN" run "$TMP_DIR/refused_test.luau" > "$TMP_DIR/ref_out.txt" 2> "$TMP_DIR/ref_err.txt"

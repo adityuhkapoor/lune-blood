@@ -11,7 +11,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <errno.h>
+#include <fcntl.h>
+#include <memory>
+#include <signal.h>
 #include <string>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -78,6 +83,84 @@ struct ScheduledTask {
     bool cancelled = false;
 };
 
+struct ChildHandle {
+    pid_t pid = -1;
+    int stdin_fd = -1;
+    int stdout_fd = -1;
+    int stderr_fd = -1;
+    bool reaped = false;
+    bool ok = false;
+    int exit_code = -1;
+
+    void close_stdin() {
+        if (stdin_fd >= 0) {
+            close(stdin_fd);
+            stdin_fd = -1;
+        }
+    }
+    void close_stdout() {
+        if (stdout_fd >= 0) {
+            close(stdout_fd);
+            stdout_fd = -1;
+        }
+    }
+    void close_stderr() {
+        if (stderr_fd >= 0) {
+            close(stderr_fd);
+            stderr_fd = -1;
+        }
+    }
+    void record_status(int st) {
+        reaped = true;
+        if (WIFEXITED(st)) {
+            exit_code = WEXITSTATUS(st);
+            ok = (exit_code == 0);
+        } else if (WIFSIGNALED(st)) {
+            exit_code = WTERMSIG(st);
+            ok = false;
+        } else {
+            exit_code = -1;
+            ok = false;
+        }
+    }
+    void wait_reap() {
+        if (reaped || pid <= 0) return;
+        int st = 0;
+        pid_t r;
+        do {
+            r = waitpid(pid, &st, 0);
+        } while (r < 0 && errno == EINTR);
+        if (r == pid) {
+            record_status(st);
+        } else if (r < 0 && errno == ECHILD) {
+            reaped = true;
+        }
+    }
+    void kill_child() {
+        if (!reaped && pid > 0) {
+            kill(pid, SIGKILL);
+        }
+    }
+    void teardown() {
+        close_stdin();
+        close_stdout();
+        close_stderr();
+        if (!reaped && pid > 0) {
+            int st = 0;
+            pid_t r = waitpid(pid, &st, WNOHANG);
+            if (r == pid) {
+                record_status(st);
+            } else if (r == 0) {
+                kill(pid, SIGKILL);
+                wait_reap();
+            } else {
+                reaped = true;
+            }
+        }
+    }
+    ~ChildHandle() { teardown(); }
+};
+
 struct RuntimeCtx {
     lua_State* main_L = nullptr;
     bool jit_enabled = true;
@@ -94,6 +177,7 @@ struct RuntimeCtx {
     std::unordered_map<std::string, int> builtin_cache;
     std::vector<ScheduledTask> deferred;
     std::vector<ScheduledTask> timers;
+    std::vector<std::unique_ptr<ChildHandle>> children;
 };
 
 static thread_local RuntimeCtx* tl_active_ctx = nullptr;
@@ -822,6 +906,454 @@ static int l_env_newindex(lua_State* L) {
     return 0;
 }
 
+static void set_cloexec(int fd) {
+    if (fd >= 0) {
+        int flags = fcntl(fd, F_GETFD, 0);
+        if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+
+struct ChildWriterUD {
+    ChildHandle* child;
+};
+
+struct ChildReaderUD {
+    ChildHandle* child;
+    bool is_stderr;
+};
+
+static int l_child_writer_write(lua_State* L) {
+    auto* ud = reinterpret_cast<ChildWriterUD*>(luaL_checkudata(L, 1, "ChildProcessWriter"));
+    if (!ud || !ud->child || ud->child->stdin_fd < 0) {
+        return 0;
+    }
+    size_t len = 0;
+    const char* data = nullptr;
+    if (lua_isbuffer(L, 2)) {
+        data = static_cast<const char*>(lua_tobuffer(L, 2, &len));
+    } else {
+        data = luaL_checklstring(L, 2, &len);
+    }
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(ud->child->stdin_fd, data + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EPIPE) break;
+            luaL_error(L, "ChildProcess stdin write failed: %s", strerror(errno));
+            return 0;
+        }
+        off += static_cast<size_t>(n);
+    }
+    return 0;
+}
+
+static int l_child_writer_close(lua_State* L) {
+    auto* ud = reinterpret_cast<ChildWriterUD*>(luaL_checkudata(L, 1, "ChildProcessWriter"));
+    if (ud && ud->child) {
+        ud->child->close_stdin();
+    }
+    return 0;
+}
+
+static int l_child_reader_read(lua_State* L) {
+    auto* ud = reinterpret_cast<ChildReaderUD*>(luaL_checkudata(L, 1, "ChildProcessReader"));
+    if (!ud || !ud->child) {
+        lua_pushnil(L);
+        return 1;
+    }
+    int& fd = ud->is_stderr ? ud->child->stderr_fd : ud->child->stdout_fd;
+    if (fd < 0) {
+        lua_pushnil(L);
+        return 1;
+    }
+    size_t chunk_size = 65536;
+    if (!lua_isnoneornil(L, 2)) {
+        int requested = luaL_checkinteger(L, 2);
+        if (requested <= 0) {
+            lua_pushlstring(L, "", 0);
+            return 1;
+        }
+        chunk_size = static_cast<size_t>(requested);
+    }
+    std::string buf(chunk_size, '\0');
+    ssize_t n;
+    do {
+        n = read(fd, &buf[0], chunk_size);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) {
+        if (n == 0) {
+            if (ud->is_stderr) ud->child->close_stderr();
+            else ud->child->close_stdout();
+        }
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushlstring(L, buf.data(), static_cast<size_t>(n));
+    return 1;
+}
+
+static int l_child_reader_read_to_end(lua_State* L) {
+    auto* ud = reinterpret_cast<ChildReaderUD*>(luaL_checkudata(L, 1, "ChildProcessReader"));
+    if (!ud || !ud->child) {
+        lua_pushlstring(L, "", 0);
+        return 1;
+    }
+    int& fd = ud->is_stderr ? ud->child->stderr_fd : ud->child->stdout_fd;
+    if (fd < 0) {
+        lua_pushlstring(L, "", 0);
+        return 1;
+    }
+    std::string out;
+    char tmp[16384];
+    while (true) {
+        ssize_t n = read(fd, tmp, sizeof(tmp));
+        if (n > 0) {
+            out.append(tmp, static_cast<size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if (ud->is_stderr) ud->child->close_stderr();
+    else ud->child->close_stdout();
+    lua_pushlstring(L, out.data(), out.size());
+    return 1;
+}
+
+static void ensure_child_stream_mets(lua_State* L) {
+    if (luaL_newmetatable(L, "ChildProcessWriter")) {
+        lua_newtable(L);
+        lua_pushcfunction(L, l_child_writer_write, "ChildProcessWriter.write");
+        lua_setfield(L, -2, "write");
+        lua_pushcfunction(L, l_child_writer_close, "ChildProcessWriter.close");
+        lua_setfield(L, -2, "close");
+        lua_setfield(L, -2, "__index");
+    }
+    lua_pop(L, 1);
+
+    if (luaL_newmetatable(L, "ChildProcessReader")) {
+        lua_newtable(L);
+        lua_pushcfunction(L, l_child_reader_read, "ChildProcessReader.read");
+        lua_setfield(L, -2, "read");
+        lua_pushcfunction(L, l_child_reader_read_to_end, "ChildProcessReader.readToEnd");
+        lua_setfield(L, -2, "readToEnd");
+        lua_setfield(L, -2, "__index");
+    }
+    lua_pop(L, 1);
+}
+
+static int l_child_status(lua_State* L) {
+    auto* child = reinterpret_cast<ChildHandle*>(lua_touserdata(L, lua_upvalueindex(1)));
+    if (!child) {
+        luaL_error(L, "Invalid ChildProcess handle");
+        return 0;
+    }
+    child->wait_reap();
+    lua_createtable(L, 0, 2);
+    lua_pushboolean(L, child->ok ? 1 : 0);
+    lua_setfield(L, -2, "ok");
+    lua_pushinteger(L, child->exit_code);
+    lua_setfield(L, -2, "code");
+    return 1;
+}
+
+static int l_child_kill(lua_State* L) {
+    auto* child = reinterpret_cast<ChildHandle*>(lua_touserdata(L, lua_upvalueindex(1)));
+    if (child) {
+        child->kill_child();
+    }
+    return 0;
+}
+
+static int l_process_create(lua_State* L) {
+    auto* ctx = get_ctx(L);
+    if (!ctx) {
+        luaL_error(L, "Missing runtime context");
+        return 0;
+    }
+    size_t plen = 0;
+    const char* prog = luaL_checklstring(L, 1, &plen);
+    std::string req = "{\"program\":";
+    json_append_escaped(req, prog, plen);
+
+    if (lua_istable(L, 2)) {
+        req.append(",\"args\":[");
+        int n = lua_objlen(L, 2);
+        for (int i = 1; i <= n; ++i) {
+            if (i > 1) req.push_back(',');
+            lua_rawgeti(L, 2, i);
+            size_t alen = 0;
+            const char* as = luaL_tolstring(L, -1, &alen);
+            json_append_escaped(req, as, alen);
+            lua_pop(L, 2);
+        }
+        req.push_back(']');
+    }
+
+    if (lua_istable(L, 3)) {
+        lua_getfield(L, 3, "cwd");
+        if (lua_isstring(L, -1)) {
+            size_t l = 0;
+            const char* s = lua_tolstring(L, -1, &l);
+            req.append(",\"cwd\":");
+            json_append_escaped(req, s, l);
+        }
+        lua_pop(L, 1);
+
+        lua_getfield(L, 3, "shell");
+        if (lua_isboolean(L, -1) && lua_toboolean(L, -1)) {
+            req.append(",\"shell\":\"true\"");
+        } else if (lua_isstring(L, -1)) {
+            size_t l = 0;
+            const char* s = lua_tolstring(L, -1, &l);
+            req.append(",\"shell\":");
+            json_append_escaped(req, s, l);
+        }
+        lua_pop(L, 1);
+
+        lua_getfield(L, 3, "env");
+        if (lua_istable(L, -1)) {
+            std::string env_json, err;
+            if (lua_to_json(L, -1, env_json, 0, err)) {
+                req.append(",\"env\":");
+                req.append(env_json);
+            }
+        }
+        lua_pop(L, 1);
+
+        lua_getfield(L, 3, "stdio");
+        if (lua_isstring(L, -1)) {
+            size_t l = 0;
+            const char* s = lua_tolstring(L, -1, &l);
+            req.append(",\"stdio\":");
+            json_append_escaped(req, s, l);
+        } else if (lua_istable(L, -1)) {
+            std::string stdio_json, err;
+            if (lua_to_json(L, -1, stdio_json, 0, err)) {
+                req.append(",\"stdio\":");
+                req.append(stdio_json);
+            }
+        }
+        lua_pop(L, 1);
+    }
+    req.push_back('}');
+
+    // Parse/wrap shell/merge env/normalize stdio and mark side effect in pure Blood.
+    std::string spec;
+    if (host_call_str(LB_OP_PROC_PREPARE, req, spec) != 0) {
+        luaL_error(L, "%s", spec.c_str());
+        return 0;
+    }
+
+    size_t off = 0;
+    auto read_str = [&](std::string& dst) -> bool {
+        if (off + 4 > spec.size()) return false;
+        uint32_t l = read_u32_le(spec, off);
+        off += 4;
+        if (off + l > spec.size()) return false;
+        dst.assign(spec.data() + off, l);
+        off += l;
+        return true;
+    };
+
+    if (spec.size() < 4) {
+        luaL_error(L, "Invalid spawn spec from host");
+        return 0;
+    }
+    uint32_t argc = read_u32_le(spec, off);
+    off += 4;
+    std::vector<std::string> args(argc);
+    for (uint32_t i = 0; i < argc; ++i) {
+        if (!read_str(args[i])) {
+            luaL_error(L, "Truncated spawn spec args");
+            return 0;
+        }
+    }
+    std::string cwd;
+    if (!read_str(cwd) || off + 5 > spec.size()) {
+        luaL_error(L, "Truncated spawn spec cwd/env");
+        return 0;
+    }
+    bool has_env = spec[off++] != 0;
+    uint32_t envc = read_u32_le(spec, off);
+    off += 4;
+    std::vector<std::string> envs(envc);
+    for (uint32_t i = 0; i < envc; ++i) {
+        if (!read_str(envs[i])) {
+            luaL_error(L, "Truncated spawn spec env");
+            return 0;
+        }
+    }
+    if (off + 3 > spec.size() || args.empty()) {
+        luaL_error(L, "Truncated spawn spec stdio");
+        return 0;
+    }
+    uint8_t stdin_mode = static_cast<uint8_t>(spec[off++]);
+    uint8_t stdout_mode = static_cast<uint8_t>(spec[off++]);
+    uint8_t stderr_mode = static_cast<uint8_t>(spec[off++]);
+
+    int in_pipe[2] = {-1, -1};
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    int exec_err_pipe[2] = {-1, -1};
+
+    auto cleanup_pipes = [&]() {
+        int* fds[8] = {&in_pipe[0], &in_pipe[1], &out_pipe[0], &out_pipe[1], &err_pipe[0], &err_pipe[1], &exec_err_pipe[0], &exec_err_pipe[1]};
+        for (int* p : fds) {
+            if (*p >= 0) { close(*p); *p = -1; }
+        }
+    };
+
+    if (pipe(exec_err_pipe) != 0) {
+        luaL_error(L, "Failed to create exec error pipe: %s", strerror(errno));
+        return 0;
+    }
+    set_cloexec(exec_err_pipe[0]);
+    set_cloexec(exec_err_pipe[1]);
+
+    if (stdin_mode == 0) {
+        if (pipe(in_pipe) != 0) { cleanup_pipes(); luaL_error(L, "pipe(stdin) failed"); return 0; }
+        set_cloexec(in_pipe[0]);
+        set_cloexec(in_pipe[1]);
+#ifdef F_SETNOSIGPIPE
+        fcntl(in_pipe[1], F_SETNOSIGPIPE, 1);
+#endif
+    }
+    if (stdout_mode == 0) {
+        if (pipe(out_pipe) != 0) { cleanup_pipes(); luaL_error(L, "pipe(stdout) failed"); return 0; }
+        set_cloexec(out_pipe[0]);
+        set_cloexec(out_pipe[1]);
+    }
+    if (stderr_mode == 0) {
+        if (pipe(err_pipe) != 0) { cleanup_pipes(); luaL_error(L, "pipe(stderr) failed"); return 0; }
+        set_cloexec(err_pipe[0]);
+        set_cloexec(err_pipe[1]);
+    }
+
+    std::vector<char*> argv_ptrs;
+    argv_ptrs.reserve(args.size() + 1);
+    for (auto& a : args) argv_ptrs.push_back(const_cast<char*>(a.c_str()));
+    argv_ptrs.push_back(nullptr);
+
+    std::vector<char*> env_ptrs;
+    if (has_env) {
+        env_ptrs.reserve(envs.size() + 1);
+        for (auto& e : envs) env_ptrs.push_back(const_cast<char*>(e.c_str()));
+        env_ptrs.push_back(nullptr);
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        int e = errno;
+        cleanup_pipes();
+        luaL_error(L, "fork() failed: %s", strerror(e));
+        return 0;
+    }
+
+    if (pid == 0) {
+        // Child process: wire stdio, chdir, env, exec.
+        auto fail_child = [&](int err) {
+            ssize_t ignored = write(exec_err_pipe[1], &err, sizeof(err));
+            (void)ignored;
+            _exit(127);
+        };
+        if (stdin_mode == 0) {
+            dup2(in_pipe[0], STDIN_FILENO);
+        } else if (stdin_mode == 2) {
+            int dn = open("/dev/null", O_RDONLY);
+            if (dn >= 0) { dup2(dn, STDIN_FILENO); close(dn); }
+        }
+        if (stdout_mode == 0) {
+            dup2(out_pipe[1], STDOUT_FILENO);
+        } else if (stdout_mode == 2) {
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) { dup2(dn, STDOUT_FILENO); close(dn); }
+        }
+        if (stderr_mode == 0) {
+            dup2(err_pipe[1], STDERR_FILENO);
+        } else if (stderr_mode == 2) {
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
+        }
+        if (!cwd.empty() && chdir(cwd.c_str()) != 0) {
+            fail_child(errno);
+        }
+        if (has_env) {
+            extern char** environ;
+            environ = env_ptrs.data();
+        }
+        execvp(argv_ptrs[0], argv_ptrs.data());
+        fail_child(errno);
+    }
+
+    // Parent process
+    close(exec_err_pipe[1]); exec_err_pipe[1] = -1;
+    if (in_pipe[0] >= 0) { close(in_pipe[0]); in_pipe[0] = -1; }
+    if (out_pipe[1] >= 0) { close(out_pipe[1]); out_pipe[1] = -1; }
+    if (err_pipe[1] >= 0) { close(err_pipe[1]); err_pipe[1] = -1; }
+
+    int child_errno = 0;
+    ssize_t en;
+    do {
+        en = read(exec_err_pipe[0], &child_errno, sizeof(child_errno));
+    } while (en < 0 && errno == EINTR);
+    close(exec_err_pipe[0]); exec_err_pipe[0] = -1;
+
+    if (en == sizeof(child_errno)) {
+        cleanup_pipes();
+        int st = 0;
+        waitpid(pid, &st, 0);
+        luaL_error(L, "Failed to spawn '%s': %s", args[0].c_str(), strerror(child_errno));
+        return 0;
+    }
+
+    auto handle = std::make_unique<ChildHandle>();
+    handle->pid = pid;
+    handle->stdin_fd = in_pipe[1];
+    handle->stdout_fd = out_pipe[0];
+    handle->stderr_fd = err_pipe[0];
+    ChildHandle* raw_child = handle.get();
+    ctx->children.push_back(std::move(handle));
+
+    ensure_child_stream_mets(L);
+
+    lua_createtable(L, 0, 5);
+
+    auto* wud = reinterpret_cast<ChildWriterUD*>(lua_newuserdata(L, sizeof(ChildWriterUD)));
+    wud->child = raw_child;
+    luaL_getmetatable(L, "ChildProcessWriter");
+    lua_setmetatable(L, -2);
+    lua_setfield(L, -2, "stdin");
+
+    auto* rud_out = reinterpret_cast<ChildReaderUD*>(lua_newuserdata(L, sizeof(ChildReaderUD)));
+    rud_out->child = raw_child;
+    rud_out->is_stderr = false;
+    luaL_getmetatable(L, "ChildProcessReader");
+    lua_setmetatable(L, -2);
+    lua_setfield(L, -2, "stdout");
+
+    auto* rud_err = reinterpret_cast<ChildReaderUD*>(lua_newuserdata(L, sizeof(ChildReaderUD)));
+    rud_err->child = raw_child;
+    rud_err->is_stderr = true;
+    luaL_getmetatable(L, "ChildProcessReader");
+    lua_setmetatable(L, -2);
+    lua_setfield(L, -2, "stderr");
+
+    lua_pushlightuserdata(L, raw_child);
+    lua_pushcclosure(L, l_child_status, "ChildProcess.status", 1);
+    lua_setfield(L, -2, "status");
+
+    lua_pushlightuserdata(L, raw_child);
+    lua_pushcclosure(L, l_child_kill, "ChildProcess.kill", 1);
+    lua_setfield(L, -2, "kill");
+
+    return 1;
+}
+
 static int open_lune_process(lua_State* L) {
     auto* ctx = get_ctx(L);
     lua_newtable(L);
@@ -881,7 +1413,7 @@ static int open_lune_process(lua_State* L) {
     lua_setfield(L, -2, "exit");
     lua_pushcfunction(L, l_process_exec, "process.exec");
     lua_setfield(L, -2, "exec");
-    lua_pushcfunction(L, l_trigger_fallback, "process.create");
+    lua_pushcfunction(L, l_process_create, "process.create");
     lua_setfield(L, -2, "create");
     return 1;
 }
@@ -2794,4 +3326,578 @@ int lb_rbxl_deserialize_lua(lua_State* L) {
     }
 
     return 1; // roots table
+}
+
+// ---------------------------------------------------------------------------
+// RBXB v1 Serializer (Lua Instance tree -> [is_place:u8, "RBXB" v1] -> Blood)
+// ---------------------------------------------------------------------------
+namespace {
+
+static inline void rbxb_put_u16(std::string& out, uint16_t v) {
+    char b[2] = { static_cast<char>(v & 0xFFu), static_cast<char>((v >> 8) & 0xFFu) };
+    out.append(b, 2);
+}
+
+static inline void rbxb_put_u32(std::string& out, uint32_t v) {
+    append_u32_le(out, v);
+}
+
+static inline void rbxb_put_i32(std::string& out, int32_t v) {
+    append_u32_le(out, static_cast<uint32_t>(v));
+}
+
+static inline void rbxb_put_u64(std::string& out, uint64_t v) {
+    rbxb_put_u32(out, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+    rbxb_put_u32(out, static_cast<uint32_t>((v >> 32) & 0xFFFFFFFFu));
+}
+
+static inline void rbxb_put_i64(std::string& out, int64_t v) {
+    rbxb_put_u64(out, static_cast<uint64_t>(v));
+}
+
+static inline void rbxb_put_f32(std::string& out, float v) {
+    uint32_t bits = 0;
+    memcpy(&bits, &v, 4);
+    rbxb_put_u32(out, bits);
+}
+
+static inline void rbxb_put_f64(std::string& out, double v) {
+    uint64_t bits = 0;
+    memcpy(&bits, &v, 8);
+    rbxb_put_u64(out, bits);
+}
+
+struct RbxbInterner {
+    std::vector<std::string> strs;
+    std::unordered_map<std::string, uint32_t> map;
+
+    uint32_t intern(const std::string& s) {
+        auto it = map.find(s);
+        if (it != map.end()) return it->second;
+        uint32_t id = static_cast<uint32_t>(strs.size());
+        strs.push_back(s);
+        map.emplace(s, id);
+        return id;
+    }
+};
+
+static std::string lua_get_roblox_type(lua_State* L, int idx) {
+    if (!lua_istable(L, idx)) return "";
+    int abs = lua_absindex(L, idx);
+    if (!lua_getmetatable(L, abs)) return "";
+    lua_getfield(L, -1, "__type");
+    std::string t;
+    if (lua_isstring(L, -1)) {
+        size_t len = 0;
+        const char* s = lua_tolstring(L, -1, &len);
+        t.assign(s, len);
+    }
+    lua_pop(L, 2);
+    return t;
+}
+
+static double lua_get_num_field(lua_State* L, int tbl_idx, const char* key, double fallback = 0.0) {
+    lua_getfield(L, tbl_idx, key);
+    double v = lua_isnumber(L, -1) ? lua_tonumber(L, -1) : fallback;
+    lua_pop(L, 1);
+    return v;
+}
+
+static bool rbxb_is_int32_prop(const std::string& pname) {
+    return pname == "RootPriority" || pname == "ZIndex" || pname == "LayoutOrder"
+        || pname == "BorderSizePixel" || pname == "MaxVisibleGraphemes"
+        || pname == "CursorPosition" || pname == "SelectionStart" || pname == "DisplayOrder";
+}
+
+static bool rbxb_is_f32_prop(const std::string& pname) {
+    return pname == "Transparency" || pname == "Reflectance"
+        || pname == "BackgroundTransparency" || pname == "TextTransparency"
+        || pname == "TextStrokeTransparency" || pname == "ImageTransparency"
+        || pname == "ScrollBarImageTransparency" || pname == "TextSize";
+}
+
+static bool rbxb_encode_value(
+    lua_State* L,
+    int val_idx,
+    const std::string& cls_name,
+    const std::string& key_name,
+    bool is_attr,
+    RbxbInterner& intern,
+    const std::unordered_map<const void*, uint32_t>& ptr_to_idx,
+    std::string& out,
+    uint8_t& out_tag
+) {
+    int abs = lua_absindex(L, val_idx);
+    int lt = lua_type(L, abs);
+    if (lt == LUA_TBOOLEAN) {
+        out_tag = RBXB_BOOL;
+        out.push_back(lua_toboolean(L, abs) ? 1 : 0);
+        return true;
+    }
+    if (lt == LUA_TSTRING) {
+        size_t len = 0;
+        const char* s = lua_tolstring(L, abs, &len);
+        out_tag = RBXB_STR_RAW;
+        rbxb_put_u32(out, static_cast<uint32_t>(len));
+        if (len > 0) out.append(s, len);
+        return true;
+    }
+    if (lt == LUA_TNUMBER) {
+        double v = lua_tonumber(L, abs);
+        if (is_attr) {
+            out_tag = RBXB_F64;
+            rbxb_put_f64(out, v);
+        } else if (cls_name == "IntValue" && key_name == "Value") {
+            out_tag = RBXB_I64;
+            rbxb_put_i64(out, static_cast<int64_t>(v));
+        } else if (cls_name == "NumberValue" && key_name == "Value") {
+            out_tag = RBXB_F64;
+            rbxb_put_f64(out, v);
+        } else if (rbxb_is_int32_prop(key_name)) {
+            out_tag = RBXB_I32;
+            rbxb_put_i32(out, static_cast<int32_t>(v));
+        } else if (rbxb_is_f32_prop(key_name)) {
+            out_tag = RBXB_F32;
+            rbxb_put_f32(out, static_cast<float>(v));
+        } else if (std::isfinite(v) && std::floor(v) == v && v >= -2147483648.0 && v <= 2147483647.0) {
+            out_tag = RBXB_I32;
+            rbxb_put_i32(out, static_cast<int32_t>(v));
+        } else if (static_cast<double>(static_cast<float>(v)) == v) {
+            out_tag = RBXB_F32;
+            rbxb_put_f32(out, static_cast<float>(v));
+        } else {
+            out_tag = RBXB_F64;
+            rbxb_put_f64(out, v);
+        }
+        return true;
+    }
+    if (lt != LUA_TTABLE) {
+        return false;
+    }
+
+    std::string rtype = lua_get_roblox_type(L, abs);
+    if (rtype == "Vector2") {
+        out_tag = RBXB_VEC2;
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "X")));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "Y")));
+        return true;
+    }
+    if (rtype == "Vector3") {
+        out_tag = RBXB_VEC3;
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "X")));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "Y")));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "Z")));
+        return true;
+    }
+    if (rtype == "CFrame") {
+        out_tag = RBXB_CFRAME;
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "X")));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "Y")));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "Z")));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "_r00", 1.0)));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "_r01", 0.0)));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "_r02", 0.0)));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "_r10", 0.0)));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "_r11", 1.0)));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "_r12", 0.0)));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "_r20", 0.0)));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "_r21", 0.0)));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "_r22", 1.0)));
+        return true;
+    }
+    if (rtype == "Color3") {
+        out_tag = RBXB_COLOR3;
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "R")));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "G")));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "B")));
+        return true;
+    }
+    if (rtype == "UDim") {
+        out_tag = RBXB_UDIM;
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "Scale")));
+        rbxb_put_i32(out, static_cast<int32_t>(lua_get_num_field(L, abs, "Offset")));
+        return true;
+    }
+    if (rtype == "UDim2") {
+        out_tag = RBXB_UDIM2;
+        lua_getfield(L, abs, "X");
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "Scale")));
+        rbxb_put_i32(out, static_cast<int32_t>(lua_get_num_field(L, -1, "Offset")));
+        lua_pop(L, 1);
+        lua_getfield(L, abs, "Y");
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "Scale")));
+        rbxb_put_i32(out, static_cast<int32_t>(lua_get_num_field(L, -1, "Offset")));
+        lua_pop(L, 1);
+        return true;
+    }
+    if (rtype == "BrickColor") {
+        out_tag = RBXB_BRICKCOLOR;
+        rbxb_put_u32(out, static_cast<uint32_t>(lua_get_num_field(L, abs, "Number", 194.0)));
+        return true;
+    }
+    if (rtype == "EnumItem") {
+        uint32_t eval = static_cast<uint32_t>(lua_get_num_field(L, abs, "Value", 0.0));
+        if (is_attr) {
+            std::string ename;
+            lua_getfield(L, abs, "EnumType");
+            if (lua_istable(L, -1)) {
+                lua_getfield(L, -1, "Name");
+                if (lua_isstring(L, -1)) {
+                    size_t el = 0;
+                    const char* es = lua_tolstring(L, -1, &el);
+                    ename.assign(es, el);
+                }
+                lua_pop(L, 1);
+            }
+            lua_pop(L, 1);
+            out_tag = RBXB_ENUM_ITEM;
+            rbxb_put_u32(out, intern.intern(ename));
+            rbxb_put_u32(out, eval);
+        } else {
+            out_tag = RBXB_ENUM;
+            rbxb_put_u32(out, eval);
+        }
+        return true;
+    }
+    if (rtype == "Instance") {
+        if (is_attr) return false;
+        out_tag = RBXB_REF;
+        const void* ptr = lua_topointer(L, abs);
+        auto it = ptr_to_idx.find(ptr);
+        rbxb_put_i32(out, it != ptr_to_idx.end() ? static_cast<int32_t>(it->second) : -1);
+        return true;
+    }
+    if (rtype == "NumberRange") {
+        out_tag = RBXB_NUMBER_RANGE;
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "Min")));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "Max")));
+        return true;
+    }
+    if (rtype == "Rect") {
+        out_tag = RBXB_RECT;
+        lua_getfield(L, abs, "Min");
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "X")));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "Y")));
+        lua_pop(L, 1);
+        lua_getfield(L, abs, "Max");
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "X")));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "Y")));
+        lua_pop(L, 1);
+        return true;
+    }
+    if (rtype == "Ray") {
+        out_tag = RBXB_RAY;
+        lua_getfield(L, abs, "Origin");
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "X")));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "Y")));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "Z")));
+        lua_pop(L, 1);
+        lua_getfield(L, abs, "Direction");
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "X")));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "Y")));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "Z")));
+        lua_pop(L, 1);
+        return true;
+    }
+    if (rtype == "NumberSequence") {
+        out_tag = RBXB_NUMBER_SEQ;
+        lua_getfield(L, abs, "Keypoints");
+        int kc = lua_istable(L, -1) ? lua_objlen(L, -1) : 0;
+        rbxb_put_u32(out, static_cast<uint32_t>(kc));
+        for (int i = 1; i <= kc; ++i) {
+            lua_rawgeti(L, -1, i);
+            rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "Time")));
+            rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "Value")));
+            rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "Envelope")));
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+        return true;
+    }
+    if (rtype == "ColorSequence") {
+        out_tag = RBXB_COLOR_SEQ;
+        lua_getfield(L, abs, "Keypoints");
+        int kc = lua_istable(L, -1) ? lua_objlen(L, -1) : 0;
+        rbxb_put_u32(out, static_cast<uint32_t>(kc));
+        for (int i = 1; i <= kc; ++i) {
+            lua_rawgeti(L, -1, i);
+            rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "Time")));
+            lua_getfield(L, -1, "Value");
+            rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "R")));
+            rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "G")));
+            rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, -1, "B")));
+            lua_pop(L, 2);
+        }
+        lua_pop(L, 1);
+        return true;
+    }
+    if (rtype == "PhysicalProperties") {
+        out_tag = RBXB_PHYS_PROPS;
+        out.push_back(1);
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "Density", 0.7)));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "Friction", 0.3)));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "Elasticity", 0.5)));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "FrictionWeight", 1.0)));
+        rbxb_put_f32(out, static_cast<float>(lua_get_num_field(L, abs, "ElasticityWeight", 1.0)));
+        return true;
+    }
+    if (rtype == "Font") {
+        out_tag = RBXB_FONT;
+        std::string fam;
+        lua_getfield(L, abs, "Family");
+        if (lua_isstring(L, -1)) {
+            size_t fl = 0;
+            const char* fs = lua_tolstring(L, -1, &fl);
+            fam.assign(fs, fl);
+        }
+        lua_pop(L, 1);
+        uint16_t weight = 400;
+        lua_getfield(L, abs, "Weight");
+        if (lua_isnumber(L, -1)) weight = static_cast<uint16_t>(lua_tonumber(L, -1));
+        else if (lua_istable(L, -1)) weight = static_cast<uint16_t>(lua_get_num_field(L, -1, "Value", 400.0));
+        lua_pop(L, 1);
+        uint8_t style = 0;
+        lua_getfield(L, abs, "Style");
+        if (lua_isnumber(L, -1)) style = static_cast<uint8_t>(lua_tonumber(L, -1));
+        else if (lua_istable(L, -1)) style = static_cast<uint8_t>(lua_get_num_field(L, -1, "Value", 0.0));
+        lua_pop(L, 1);
+        rbxb_put_u32(out, static_cast<uint32_t>(fam.size()));
+        out.append(fam);
+        rbxb_put_u16(out, weight);
+        out.push_back(style);
+        return true;
+    }
+    return false;
+}
+
+struct SerInstRec {
+    int32_t parent_idx;
+    uint32_t class_name_id;
+    uint32_t name_str_id;
+    std::string class_name;
+};
+
+static void rbxb_collect_tree(
+    lua_State* L,
+    int inst_idx,
+    int32_t parent_idx,
+    int insts_tbl_idx,
+    RbxbInterner& intern,
+    std::unordered_map<const void*, uint32_t>& ptr_to_idx,
+    std::vector<SerInstRec>& recs
+) {
+    if (!lua_istable(L, inst_idx)) return;
+    int abs = lua_absindex(L, inst_idx);
+    const void* ptr = lua_topointer(L, abs);
+    if (ptr_to_idx.find(ptr) != ptr_to_idx.end()) return;
+
+    uint32_t my_idx = static_cast<uint32_t>(recs.size());
+    ptr_to_idx.emplace(ptr, my_idx);
+
+    std::string cls = "Instance";
+    lua_pushliteral(L, "_className");
+    lua_rawget(L, abs);
+    if (lua_isstring(L, -1)) {
+        size_t l = 0;
+        const char* s = lua_tolstring(L, -1, &l);
+        cls.assign(s, l);
+    }
+    lua_pop(L, 1);
+
+    std::string nm = cls;
+    lua_pushliteral(L, "_name");
+    lua_rawget(L, abs);
+    if (lua_isstring(L, -1)) {
+        size_t l = 0;
+        const char* s = lua_tolstring(L, -1, &l);
+        nm.assign(s, l);
+    }
+    lua_pop(L, 1);
+
+    recs.push_back(SerInstRec{
+        parent_idx,
+        intern.intern(cls),
+        intern.intern(nm),
+        cls,
+    });
+    lua_pushvalue(L, abs);
+    lua_rawseti(L, insts_tbl_idx, static_cast<int>(my_idx + 1));
+
+    lua_pushliteral(L, "_children");
+    lua_rawget(L, abs);
+    if (lua_istable(L, -1)) {
+        int ch_abs = lua_gettop(L);
+        int n = lua_objlen(L, ch_abs);
+        for (int i = 1; i <= n; ++i) {
+            lua_rawgeti(L, ch_abs, i);
+            rbxb_collect_tree(L, -1, static_cast<int32_t>(my_idx), insts_tbl_idx, intern, ptr_to_idx, recs);
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+}
+
+} // namespace
+
+int lb_rbxl_serialize_lua(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    bool is_place = lua_toboolean(L, 2) != 0;
+
+    RbxbInterner intern;
+    std::unordered_map<const void*, uint32_t> ptr_to_idx;
+    std::vector<SerInstRec> recs;
+
+    lua_newtable(L);
+    int insts_tbl_idx = lua_gettop(L);
+
+    int root_n = lua_objlen(L, 1);
+    for (int i = 1; i <= root_n; ++i) {
+        lua_rawgeti(L, 1, i);
+        rbxb_collect_tree(L, -1, -1, insts_tbl_idx, intern, ptr_to_idx, recs);
+        lua_pop(L, 1);
+    }
+
+    std::string props_buf;
+    std::string attrs_buf;
+    std::string tags_buf;
+    uint32_t prop_count = 0;
+    uint32_t attr_count = 0;
+    uint32_t tag_count = 0;
+
+    for (uint32_t i = 0; i < static_cast<uint32_t>(recs.size()); ++i) {
+        lua_rawgeti(L, insts_tbl_idx, static_cast<int>(i + 1));
+        int inst_abs = lua_gettop(L);
+        const std::string& cls_name = recs[i].class_name;
+
+        // Properties
+        lua_pushliteral(L, "_props");
+        lua_rawget(L, inst_abs);
+        if (lua_istable(L, -1)) {
+            int p_abs = lua_gettop(L);
+            std::vector<std::string> keys;
+            lua_pushnil(L);
+            while (lua_next(L, p_abs) != 0) {
+                if (lua_type(L, -2) == LUA_TSTRING) {
+                    size_t kl = 0;
+                    const char* ks = lua_tolstring(L, -2, &kl);
+                    keys.emplace_back(ks, kl);
+                }
+                lua_pop(L, 1);
+            }
+            std::sort(keys.begin(), keys.end());
+            for (const auto& k : keys) {
+                lua_pushlstring(L, k.data(), k.size());
+                lua_rawget(L, p_abs);
+                std::string encoded;
+                uint8_t tag = RBXB_NIL;
+                if (rbxb_encode_value(L, -1, cls_name, k, false, intern, ptr_to_idx, encoded, tag)) {
+                    uint32_t key_id = intern.intern(k);
+                    rbxb_put_u32(props_buf, i);
+                    rbxb_put_u32(props_buf, key_id);
+                    props_buf.push_back(static_cast<char>(tag));
+                    props_buf.append(encoded);
+                    prop_count++;
+                }
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
+
+        // Attributes
+        lua_pushliteral(L, "_attrs");
+        lua_rawget(L, inst_abs);
+        if (lua_istable(L, -1)) {
+            int a_abs = lua_gettop(L);
+            std::vector<std::string> keys;
+            lua_pushnil(L);
+            while (lua_next(L, a_abs) != 0) {
+                if (lua_type(L, -2) == LUA_TSTRING) {
+                    size_t kl = 0;
+                    const char* ks = lua_tolstring(L, -2, &kl);
+                    keys.emplace_back(ks, kl);
+                }
+                lua_pop(L, 1);
+            }
+            std::sort(keys.begin(), keys.end());
+            for (const auto& k : keys) {
+                lua_pushlstring(L, k.data(), k.size());
+                lua_rawget(L, a_abs);
+                std::string encoded;
+                uint8_t tag = RBXB_NIL;
+                if (rbxb_encode_value(L, -1, cls_name, k, true, intern, ptr_to_idx, encoded, tag)) {
+                    uint32_t key_id = intern.intern(k);
+                    rbxb_put_u32(attrs_buf, i);
+                    rbxb_put_u32(attrs_buf, key_id);
+                    attrs_buf.push_back(static_cast<char>(tag));
+                    attrs_buf.append(encoded);
+                    attr_count++;
+                }
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
+
+        // Tags
+        lua_pushliteral(L, "_tags");
+        lua_rawget(L, inst_abs);
+        if (lua_istable(L, -1)) {
+            int t_abs = lua_gettop(L);
+            std::vector<std::string> tnames;
+            lua_pushnil(L);
+            while (lua_next(L, t_abs) != 0) {
+                if (lua_type(L, -2) == LUA_TSTRING && lua_toboolean(L, -1)) {
+                    size_t tl = 0;
+                    const char* ts = lua_tolstring(L, -2, &tl);
+                    tnames.emplace_back(ts, tl);
+                }
+                lua_pop(L, 1);
+            }
+            std::sort(tnames.begin(), tnames.end());
+            for (const auto& tn : tnames) {
+                uint32_t tid = intern.intern(tn);
+                rbxb_put_u32(tags_buf, i);
+                rbxb_put_u32(tags_buf, tid);
+                tag_count++;
+            }
+        }
+        lua_pop(L, 1);
+
+        lua_pop(L, 1); // pop inst
+    }
+
+    lua_pop(L, 1); // pop insts_tbl
+
+    std::string packet;
+    packet.reserve(64 + intern.strs.size() * 16 + recs.size() * 16
+        + props_buf.size() + attrs_buf.size() + tags_buf.size());
+    packet.push_back(is_place ? 1 : 0);
+    packet.append("RBXB", 4);
+    rbxb_put_u32(packet, 1);
+    rbxb_put_u32(packet, static_cast<uint32_t>(intern.strs.size()));
+    rbxb_put_u32(packet, static_cast<uint32_t>(recs.size()));
+    rbxb_put_u32(packet, prop_count);
+    rbxb_put_u32(packet, attr_count);
+    rbxb_put_u32(packet, tag_count);
+
+    for (const auto& s : intern.strs) {
+        rbxb_put_u32(packet, static_cast<uint32_t>(s.size()));
+        packet.append(s);
+    }
+    for (uint32_t i = 0; i < static_cast<uint32_t>(recs.size()); ++i) {
+        rbxb_put_i32(packet, static_cast<int32_t>(i));
+        rbxb_put_i32(packet, recs[i].parent_idx);
+        rbxb_put_u32(packet, recs[i].class_name_id);
+        rbxb_put_u32(packet, recs[i].name_str_id);
+    }
+    packet.append(props_buf);
+    packet.append(attrs_buf);
+    packet.append(tags_buf);
+
+    std::string bin;
+    if (host_call_str(LB_OP_RBXL_SERIALIZE, packet, bin) != 0) {
+        luaL_error(L, "%s", bin.c_str());
+        return 0;
+    }
+    lua_pushlstring(L, bin.data(), bin.size());
+    return 1;
 }

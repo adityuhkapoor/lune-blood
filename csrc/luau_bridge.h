@@ -120,6 +120,7 @@ enum LbHostOp {
     LB_OP_PROC_ENV_SET        = 43,  // req: [klen:u32, k, vlen:u32, v]
     LB_OP_PROC_EXEC           = 44,  // [json_len:u32, has_stdin:u8, json, stdin] -> [code:u32, stdout_len:u32, stdout, stderr]
     LB_OP_PROC_OS_INFO        = 45,  // req: empty -> resp: json {os, arch, endianness}
+    LB_OP_PROC_PREPARE        = 46,  // req: json {program, args, cwd, shell, env, stdio} -> resp: packed spawn spec
 
     // @lune/serde (60..79)
     LB_OP_SERDE_JSON_PRETTY   = 60,  // req: json -> resp: pretty json
@@ -157,8 +158,9 @@ enum LbHostOp {
     LB_OP_NET_URL_ENCODE      = 111, // req: [binary:u8, text...] -> resp: encoded
     LB_OP_NET_URL_DECODE      = 112, // req: [binary:u8, text...] -> resp: decoded
 
-    // @lune/roblox binary deserializer (120..129)
+    // @lune/roblox binary deserializer / serializer (120..129)
     LB_OP_RBXL_DESERIALIZE    = 120, // req: raw .rbxl/.rbxm bytes -> resp: "RBXB" v1 wire buffer
+    LB_OP_RBXL_SERIALIZE      = 121, // req: [is_place:u8, "RBXB" v1 wire buffer] -> resp: raw .rbxl/.rbxm bytes
 };
 
 #ifdef __cplusplus
