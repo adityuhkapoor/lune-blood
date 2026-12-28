@@ -32,7 +32,7 @@ priv fn set_err(out_handle: u64, msg: str) -> i32 needs { LuauBridge } {
 }
 
 priv fn dispatch_inner(op: u32, req: [u8], out_handle: u64) -> i32
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, LuauBridge }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Dns, LuauBridge }
 {
     // --- Bytecode cache & require resolver (1..19) ---
     if op == 1u32 {
@@ -563,6 +563,46 @@ priv fn dispatch_inner(op: u32, req: [u8], out_handle: u64) -> i32
             return 0i32
         } catch {
             std.Malformed { .. } => { return set_err(out_handle, "Invalid percent-encoded input") }
+        }
+    }
+    if op == 113u32 {
+        try {
+            let wire = net_http_parse_request_wire(req)?
+            LuauBridge.outbuf_set(out_handle, wire)
+            return 0i32
+        } catch {
+            std.Malformed { at } => { return set_err(out_handle, "Malformed HTTP/1.1 request at byte ${at}") }
+        }
+    }
+    if op == 114u32 {
+        try {
+            let resp = net_http_format_response_wire(req)?
+            LuauBridge.outbuf_set(out_handle, resp)
+            return 0i32
+        } catch {
+            std.Malformed { at } => { return set_err(out_handle, "Malformed HTTP/1.1 response format input at byte ${at}") }
+        }
+    }
+    if op == 115u32 {
+        LuauBridge.outbuf_set(out_handle, net_ws_accept_key(req))
+        return 0i32
+    }
+    if op == 116u32 {
+        try {
+            let frame = net_ws_encode_wire(req)?
+            LuauBridge.outbuf_set(out_handle, frame)
+            return 0i32
+        } catch {
+            std.Malformed { at } => { return set_err(out_handle, "Malformed WebSocket encode input at byte ${at}") }
+        }
+    }
+    if op == 117u32 {
+        try {
+            let decoded = net_ws_decode_wire(req)?
+            LuauBridge.outbuf_set(out_handle, decoded)
+            return 0i32
+        } catch {
+            std.Malformed { at } => { return set_err(out_handle, "Malformed WebSocket frame at byte ${at}") }
         }
     }
 

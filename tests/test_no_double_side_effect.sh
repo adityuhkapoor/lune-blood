@@ -3,12 +3,12 @@ set -euo pipefail
 
 # Verifies that lune-blood NEVER duplicates side effects when a script hits an
 # unimplemented API:
-# 1. Dynamic fallback after POST (bypasses static scanner via dynamic key lookup)
+# 1. Dynamic fallback after POST (bypasses static scanner via dynamic wss:// URL)
 #    must refuse mid-script fallback, exit non-zero, and POST exactly 1 time.
-# 2. Static net.serve after POST is pre-routed before line 1 to upstream
-#    lune and POSTs exactly 1 time.
-# 3. Transitive require() containing net.serve is pre-routed before line 1 and
-#    POSTs exactly 1 time.
+# 2. Static net.socket("wss://...") after POST is pre-routed before line 1 to
+#    upstream lune and POSTs exactly 1 time.
+# 3. Transitive require() containing net.socket("wss://...") is pre-routed before
+#    line 1 and POSTs exactly 1 time.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${1:-$ROOT/build/lune-blood}"
@@ -75,13 +75,13 @@ exit 0
 EOF
 chmod +x "$FAKE_UPSTREAM"
 
-# --- Test 1: Dynamic POST then net["ser" .. "ve"] (runtime side-effect latch) ---
+# --- Test 1: Dynamic POST then net.socket("w" .. "ss://...") (runtime side-effect latch) ---
 cat > "$TMP_DIR/t1_dynamic.luau" <<EOF
 local net = require("@lune/net")
 local r = net.request({ url = "http://127.0.0.1:$PORT/count", method = "POST", body = "once" })
 assert(r.ok)
-local key = "ser" .. "ve"
-net[key](0, function() return "ok" end)
+local scheme = "w" .. "ss://"
+net.socket(scheme .. "example.invalid/ws")
 EOF
 
 set +e
@@ -103,11 +103,11 @@ if [ -s "$UPSTREAM_LOG" ]; then
 fi
 echo "PASS Test 1: runtime latch blocked mid-script fallback after POST (rc=$RC, count=$COUNT1)"
 
-# --- Test 2: Static POST then net.serve (pre-run static scanner routes BEFORE line 1) ---
+# --- Test 2: Static POST then net.socket("wss://...") (pre-run static scanner routes BEFORE line 1) ---
 cat > "$TMP_DIR/t2_static.luau" <<EOF
 local net = require("@lune/net")
 net.request({ url = "http://127.0.0.1:$PORT/count", method = "POST", body = "static" })
-net.serve(0, function() return "ok" end)
+net.socket("wss://example.invalid/ws")
 EOF
 
 LUNE_BLOOD_REAL_BIN="$FAKE_UPSTREAM" "$BIN" run "$TMP_DIR/t2_static.luau"
@@ -117,13 +117,12 @@ if [ "$COUNT2" != "2" ]; then
     echo "FAIL Test 2: expected cumulative POST count=2 (+1 only), got $COUNT2" >&2
     exit 1
 fi
-echo "PASS Test 2: static pre-scanner routed net.serve up front before line 1 (delta=+1)"
+echo "PASS Test 2: static pre-scanner routed net.socket wss:// up front before line 1 (delta=+1)"
 
-# --- Test 3: Transitive require() using net.serve (pre-run require graph scan) ---
+# --- Test 3: Transitive require() using unknown @lune/* builtin (pre-run require graph scan) ---
 cat > "$TMP_DIR/helper.luau" <<EOF
-local net = require("@lune/net")
 return function()
-    return net.serve(0, function() return "ok" end)
+    return require("@lune/future_builtin")
 end
 EOF
 cat > "$TMP_DIR/t3_require.luau" <<EOF
@@ -139,7 +138,7 @@ if [ "$COUNT3" != "3" ]; then
     echo "FAIL Test 3: expected cumulative POST count=3 (+1 only), got $COUNT3" >&2
     exit 1
 fi
-echo "PASS Test 3: transitive require() pre-scanner routed net.serve up front before line 1 (delta=+1)"
+echo "PASS Test 3: transitive require() pre-scanner routed unknown builtin up front before line 1 (delta=+1)"
 
 # --- Test 4: @lune/roblox runs natively with default BasePart properties (no upstream) ---
 cat > "$TMP_DIR/t4_roblox.luau" <<EOF

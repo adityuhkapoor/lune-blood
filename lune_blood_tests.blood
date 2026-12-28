@@ -85,8 +85,9 @@ test "require scan tolerates multibyte characters inside keyword probes" {
     assert source_needs_upstream_reason("r.serializePlace(dm)", true) == .None
     assert source_needs_upstream_reason("r.serializeModel({ p })", true) == .None
     assert source_needs_upstream_reason("process.create('echo', { 'hi' })", true) == .None
-    assert source_needs_upstream_reason("net.serve(8080, fn)", true) == .Some("net.serve requires upstream lune")
-    assert source_needs_upstream_reason("net.socket('ws://x')", true) == .Some("net.socket requires upstream lune")
+    assert source_needs_upstream_reason("net.serve(8080, fn)", true) == .None
+    assert source_needs_upstream_reason("net.socket('ws://x')", true) == .None
+    assert source_needs_upstream_reason("net.socket('wss://x')", true) == .Some("net.socket wss:// requires upstream lune")
 }
 
 priv fn test_push_chunk(mut out: std.bytes.Bytes, tag: str, payload: [u8], compress_zstd: bool) {
@@ -487,4 +488,129 @@ test "fallback ledger write read aggregate rotate clear" {
         tmp.close()?
         assert check_err == .None
     }
+}
+
+priv fn test_read_u32_le(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        | (b[off + 1u64].to_u64() << 8u64)
+        | (b[off + 2u64].to_u64() << 16u64)
+        | (b[off + 3u64].to_u64() << 24u64)
+}
+
+test "ws accept key matches RFC 6455 test vector" {
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    assert net_ws_accept_key(key) == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "ws frame encode and decode roundtrip unmasked masked extended control" {
+    let zero_mask: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    // 1. Unmasked short text frame
+    let f1 = net_ws_encode_frame(0x1u8, false, zero_mask, "hello")
+    let d1 = net_ws_decode_wire(f1)?
+    assert d1[0] == 1u8
+    assert test_read_u32_le(d1, 1u64) == f1.len()
+    assert d1[5] == 1u8 // FIN
+    assert d1[6] == 0x1u8 // opcode text
+    assert d1[7] == 0u8 // unmasked
+    let p1_len = test_read_u32_le(d1, 8u64)
+    assert p1_len == 5u64
+    assert std.text.from_utf8_slice(d1[12..(12u64 + p1_len)])? == "hello"
+
+    // 2. Masked client text frame
+    let mask: [u8; 4] = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    let f2 = net_ws_encode_frame(0x1u8, true, mask, "Hello")
+    // Verify wire bytes are actually masked
+    assert f2[6] == (72u8 ^ 0x37u8)
+    let d2 = net_ws_decode_wire(f2)?
+    assert d2[0] == 1u8
+    assert d2[7] == 1u8 // masked
+    let p2_len = test_read_u32_le(d2, 8u64)
+    assert std.text.from_utf8_slice(d2[12..(12u64 + p2_len)])? == "Hello"
+
+    // 3. 16-bit extended length payload (>125 bytes)
+    let big = std.bytes.Bytes.with_capacity(300u64)
+    let i: u64 = 0u64
+    while i < 300u64 {
+        big.push_byte(((i * 7u64) & 255u64).to_u8())
+        i = i + 1u64
+    }
+    let f3 = net_ws_encode_frame(0x2u8, true, mask, big.view_of())
+    assert (f3[1] & 0x7Fu8) == 126u8
+    let d3 = net_ws_decode_wire(f3)?
+    assert d3[0] == 1u8
+    assert d3[6] == 0x2u8 // opcode binary
+    let p3_len = test_read_u32_le(d3, 8u64)
+    assert p3_len == 300u64
+    let j: u64 = 0u64
+    while j < 300u64 {
+        assert d3[12u64 + j] == big.byte(j)
+        j = j + 1u64
+    }
+
+    // 4. Control frames: close (1000) and ping
+    let close_body: [u8; 2] = [0x03u8, 0xE8u8] // 1000 BE
+    let fc = net_ws_encode_frame(0x8u8, false, zero_mask, close_body)
+    let dc = net_ws_decode_wire(fc)?
+    assert dc[0] == 1u8 && dc[6] == 0x8u8 && test_read_u32_le(dc, 8u64) == 2u64
+    assert dc[12] == 0x03u8 && dc[13] == 0xE8u8
+
+    let fp = net_ws_encode_frame(0x9u8, true, mask, "ping")
+    let dp = net_ws_decode_wire(fp)?
+    assert dp[0] == 1u8 && dp[6] == 0x9u8
+    assert std.text.from_utf8_slice(dp[12..16])? == "ping"
+
+    // 5. Incomplete frame returns status 0
+    let inc = net_ws_decode_wire(f3[0..10])?
+    assert inc.len() == 1u64 && inc[0] == 0u8
+}
+
+test "http11 request parse and response format" {
+    // Incomplete request
+    let inc = net_http_parse_request_wire("GET /hi HTTP/1.1\r\nHost: x\r\n")?
+    assert inc.len() == 1u64 && inc[0] == 0u8
+
+    // Complete POST with query, headers, and Content-Length
+    let req_raw = "POST /api/item?a=1&b=hello+world HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-Test: yes\r\nContent-Length: 4\r\n\r\nbody"
+    let parsed = net_http_parse_request_wire(req_raw)?
+    assert parsed[0] == 1u8
+    assert test_read_u32_le(parsed, 1u64) == req_raw.len()
+
+    // Chunked transfer-encoding decode
+    let chunked_raw = "POST /chunk HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+    let cparsed = net_http_parse_request_wire(chunked_raw)?
+    assert cparsed[0] == 1u8
+    assert test_read_u32_le(cparsed, 1u64) == chunked_raw.len()
+
+    let dec = net_http_decode_chunked("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")?
+    assert std.text.from_utf8_slice(dec)? == "hello world"
+
+    // Response formatter: 200 OK adds Content-Length and Connection: close
+    let fmt_in = std.bytes.Bytes.new()
+    fmt_in.push_u16_le(200u16)
+    fmt_in.push_u32_le(1u32)
+    fmt_in.push_u32_le(12u32); fmt_in.push_str("Content-Type")
+    fmt_in.push_u32_le(10u32); fmt_in.push_str("text/plain")
+    fmt_in.push_u32_le(2u32); fmt_in.push_str("ok")
+    let resp = net_http_format_response_wire(fmt_in.view_of())?
+    let resp_s = std.text.from_utf8_slice(resp)?
+    assert resp_s.starts_with("HTTP/1.1 200 OK\r\n")
+    assert resp_s.contains("Content-Length: 2\r\n")
+    assert resp_s.contains("Connection: close\r\n")
+    assert resp_s.ends_with("\r\n\r\nok")
+
+    // Response formatter: 101 Switching Protocols omits Content-Length & Connection: close
+    let ws_fmt = std.bytes.Bytes.new()
+    ws_fmt.push_u16_le(101u16)
+    ws_fmt.push_u32_le(3u32)
+    ws_fmt.push_u32_le(7u32); ws_fmt.push_str("Upgrade")
+    ws_fmt.push_u32_le(9u32); ws_fmt.push_str("websocket")
+    ws_fmt.push_u32_le(10u32); ws_fmt.push_str("Connection")
+    ws_fmt.push_u32_le(7u32); ws_fmt.push_str("Upgrade")
+    ws_fmt.push_u32_le(20u32); ws_fmt.push_str("Sec-WebSocket-Accept")
+    ws_fmt.push_u32_le(28u32); ws_fmt.push_str("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    ws_fmt.push_u32_le(0u32)
+    let ws_resp_s = std.text.from_utf8_slice(net_http_format_response_wire(ws_fmt.view_of())?)?
+    assert ws_resp_s.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+    assert !ws_resp_s.contains("Content-Length:")
+    assert !ws_resp_s.contains("Connection: close")
 }

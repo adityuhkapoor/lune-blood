@@ -157,6 +157,11 @@ enum LbHostOp {
     LB_OP_NET_REQUEST         = 110, // req: json {url, method, headers, body} -> resp: json {ok, statusCode, statusMessage, headers, body}
     LB_OP_NET_URL_ENCODE      = 111, // req: [binary:u8, text...] -> resp: encoded
     LB_OP_NET_URL_DECODE      = 112, // req: [binary:u8, text...] -> resp: decoded
+    LB_OP_NET_HTTP_PARSE      = 113, // req: raw HTTP/1.1 request bytes -> resp: [status:u8, ...]
+    LB_OP_NET_HTTP_FORMAT     = 114, // req: [status:u16, hdr_count:u32, (k,v)*, body] -> resp: HTTP/1.1 bytes
+    LB_OP_NET_WS_ACCEPT_KEY   = 115, // req: Sec-WebSocket-Key -> resp: Sec-WebSocket-Accept
+    LB_OP_NET_WS_ENCODE       = 116, // req: [opcode:u8, masked:u8, mask:4B, payload...] -> resp: WS frame
+    LB_OP_NET_WS_DECODE       = 117, // req: raw WS bytes -> resp: [status:u8, ...]
 
     // @lune/roblox binary deserializer / serializer (120..129)
     LB_OP_RBXL_DESERIALIZE    = 120, // req: raw .rbxl/.rbxm bytes -> resp: "RBXB" v1 wire buffer
