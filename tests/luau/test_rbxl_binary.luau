@@ -1,0 +1,183 @@
+-- End-to-end binary .rbxl/.rbxm deserialization + @lune/roblox property parity test.
+local process = require("@lune/process")
+local roblox = require("@lune/roblox")
+local serde = require("@lune/serde")
+local stdio = require("@lune/stdio")
+
+local passed = 0
+local failed = 0
+
+local function check(cond: boolean, name: string)
+	if cond then
+		passed += 1
+	else
+		failed += 1
+		stdio.ewrite("FAIL: " .. name .. "\n")
+	end
+end
+
+-- 1. BasePart default properties and CFrame/Position synchronization
+local mp = roblox.Instance.new("MeshPart")
+check(mp:IsA("BasePart") and mp:IsA("PVInstance") and mp:IsA("Instance"), "MeshPart IsA chain")
+check(mp.Color ~= nil and mp.BrickColor ~= nil and mp.Material ~= nil, "MeshPart visual defaults")
+check(mp.CanCollide == true and mp.CanTouch == true and mp.CanQuery == true and mp.CastShadow == true, "MeshPart physics defaults")
+check(mp.Massless == false and mp.Locked == false and mp.Reflectance == 0 and mp.RootPriority == 0, "MeshPart extra defaults")
+check(mp.PivotOffset ~= nil and mp.MeshId == "" and mp.TextureID == "", "MeshPart mesh defaults")
+
+local part = roblox.Instance.new("Part")
+check(part.Shape == roblox.Enum.PartType.Block, "Part default Shape")
+part.CFrame = roblox.CFrame.new(10, 20, 30) * roblox.CFrame.Angles(0, math.pi / 2, 0)
+check(part.Position.X == 10 and part.Position.Y == 20 and part.Position.Z == 30, "CFrame write syncs Position")
+part.Position = roblox.Vector3.new(1, 2, 3)
+check(part.CFrame.X == 1 and part.CFrame.Y == 2 and part.CFrame.Z == 3, "Position write syncs CFrame translation")
+check(math.abs(part.CFrame._r02 - 1) < 1e-4, "Position write preserves CFrame rotation")
+
+-- 2. Model, Script, GuiObject, and *Value defaults
+local mdl = roblox.Instance.new("Model")
+check(mdl.WorldPivot ~= nil and mdl.PrimaryPart == nil, "Model defaults")
+local ms = roblox.Instance.new("ModuleScript")
+check(ms.Source == "" and ms.Disabled == false and ms.Enabled == true, "ModuleScript defaults")
+local lbl = roblox.Instance.new("TextLabel")
+check(lbl:IsA("GuiObject") and lbl.Visible == true and lbl.ZIndex == 1 and lbl.Text == "", "TextLabel defaults")
+check(lbl.Size ~= nil and lbl.Position ~= nil and lbl.AnchorPoint ~= nil and lbl.BackgroundColor3 ~= nil, "GuiObject layout defaults")
+check(roblox.Instance.new("StringValue").Value == "", "StringValue default")
+check(roblox.Instance.new("NumberValue").Value == 0, "NumberValue default")
+check(roblox.Instance.new("IntValue").Value == 0, "IntValue default")
+check(roblox.Instance.new("BoolValue").Value == false, "BoolValue default")
+check(roblox.Instance.new("Color3Value").Value ~= nil, "Color3Value default")
+check(roblox.Instance.new("Vector3Value").Value ~= nil, "Vector3Value default")
+check(roblox.Instance.new("CFrameValue").Value ~= nil, "CFrameValue default")
+
+-- 3. Ancestor lookup, GetPropertyChangedSignal, GetService
+local dm = roblox.Instance.new("DataModel")
+local rs = dm:GetService("ReplicatedStorage")
+check(rs.Name == "ReplicatedStorage" and rs.ClassName == "ReplicatedStorage", "GetService creates named service")
+local sub = roblox.Instance.new("Folder", rs)
+sub.Name = "Sub"
+local child = roblox.Instance.new("Part", sub)
+child.Name = "Target"
+check(child:FindFirstAncestorOfClass("ReplicatedStorage") == rs, "FindFirstAncestorOfClass")
+check(child:FindFirstAncestorWhichIsA("ServiceProvider") == dm, "FindFirstAncestorWhichIsA")
+local conn = child:GetPropertyChangedSignal("Size"):Connect(function() end)
+check(conn.Connected == true, "GetPropertyChangedSignal Connect")
+conn:Disconnect()
+check(conn.Connected == false, "GetPropertyChangedSignal Disconnect")
+
+-- 4. Build synthetic binary .rbxl containing Folder, ModuleScript, Part with ZSTD + raw chunks
+local function interleaveU32(vals: { number }): string
+	local n = #vals
+	local out = table.create(n * 4)
+	for b = 0, 3 do
+		local shift = (3 - b) * 8
+		for i = 1, n do
+			out[#out + 1] = string.char(bit32.band(bit32.rshift(vals[i], shift), 0xFF))
+		end
+	end
+	return table.concat(out)
+end
+
+local function zigzag(v: number): number
+	if v >= 0 then
+		return v * 2
+	else
+		return (-v) * 2 - 1
+	end
+end
+
+local function rotF32(v: number): number
+	local u = string.unpack("<I4", string.pack("<f", v))
+	return bit32.bor(bit32.lshift(u, 1), bit32.rshift(u, 31))
+end
+
+local function chunk(tag: string, payload: string, useZstd: boolean?): string
+	if useZstd then
+		local comp = serde.compress("zstd", payload)
+		return tag .. string.pack("<I4I4I4", #comp, #payload, 0) .. comp
+	end
+	return tag .. string.pack("<I4I4I4", 0, #payload, 0) .. payload
+end
+
+local function propStr(cid: number, name: string, vals: { string }, typeId: number?): string
+	local parts = { string.pack("<I4I4", cid, #name) .. name .. string.char(typeId or 0x01) }
+	for _, s in ipairs(vals) do
+		parts[#parts + 1] = string.pack("<I4", #s) .. s
+	end
+	return table.concat(parts)
+end
+
+local function lz4LiteralOnly(s: string): string
+	-- Valid LZ4 block encoding purely as literals (handles length >= 15).
+	local ll = #s
+	if ll < 15 then
+		return string.char(bit32.lshift(ll, 4)) .. s
+	end
+	local hdr = { string.char(0xF0) }
+	local rem = ll - 15
+	while rem >= 255 do
+		hdr[#hdr + 1] = string.char(255)
+		rem -= 255
+	end
+	hdr[#hdr + 1] = string.char(rem)
+	hdr[#hdr + 1] = s
+	return table.concat(hdr)
+end
+
+local function chunkLz4(tag: string, payload: string): string
+	local comp = lz4LiteralOnly(payload)
+	return tag .. string.pack("<I4I4I4", #comp, #payload, 0) .. comp
+end
+
+-- Build attribute blob: { greeting = "hi", power = 42.5, active = true, offset = Vector3(1, 2, 3) }
+local attrBlob = string.pack("<I4", 4)
+	.. string.pack("<I4", 8) .. "greeting" .. string.char(0x02) .. string.pack("<I4", 2) .. "hi"
+	.. string.pack("<I4", 5) .. "power" .. string.char(0x06) .. string.pack("<d", 42.5)
+	.. string.pack("<I4", 6) .. "active" .. string.char(0x03) .. string.char(1)
+	.. string.pack("<I4", 6) .. "offset" .. string.char(0x11) .. string.pack("<fff", 1, 2, 3)
+
+local srcCode = "return { answer = 42 }"
+local rbxl = "<roblox!\x89\xff\x0d\x0a\x1a\x0a"
+	.. string.pack("<I2i4i4I8", 0, 3, 3, 0)
+	.. chunk("INST", string.pack("<I4I4", 0, 17) .. "ReplicatedStorage" .. string.char(1) .. string.pack("<I4", 1) .. interleaveU32({ zigzag(0) }), true)
+	.. chunkLz4("INST", string.pack("<I4I4", 1, 12) .. "ModuleScript" .. string.char(0) .. string.pack("<I4", 1) .. interleaveU32({ zigzag(1) }))
+	.. chunk("INST", string.pack("<I4I4", 2, 4) .. "Part" .. string.char(0) .. string.pack("<I4", 1) .. interleaveU32({ zigzag(2) }), false)
+	.. chunk("PROP", propStr(0, "Name", { "ReplicatedStorage" }), true)
+	.. chunk("PROP", propStr(1, "Name", { "Config" }), false)
+	.. chunkLz4("PROP", propStr(1, "Source", { srcCode }))
+	.. chunk("PROP", propStr(2, "Name", { "Floor" }), false)
+	.. chunk("PROP", string.pack("<I4I4", 2, 4) .. "Size" .. string.char(0x0E) .. interleaveU32({ rotF32(10) }) .. interleaveU32({ rotF32(1) }) .. interleaveU32({ rotF32(12) }), true)
+	.. chunk("PROP", string.pack("<I4I4", 2, 6) .. "CFrame" .. string.char(0x10) .. string.char(0x02) .. interleaveU32({ rotF32(5) }) .. interleaveU32({ rotF32(6) }) .. interleaveU32({ rotF32(7) }), false)
+	.. chunk("PROP", string.pack("<I4I4", 2, 11) .. "Color3uint8" .. string.char(0x1A) .. string.char(255, 0, 128), false)
+	.. chunk("PROP", propStr(2, "Tags", { "solid\0ground" }), false)
+	.. chunk("PROP", propStr(2, "AttributesSerialize", { attrBlob }), false)
+	.. chunk("PRNT", string.char(0) .. string.pack("<I4", 3) .. interleaveU32({ zigzag(0), zigzag(1), zigzag(1) }) .. interleaveU32({ zigzag(-1), zigzag(1), zigzag(0) }), true)
+	.. "END\0" .. string.pack("<I4I4I4", 0, 0, 0)
+
+-- Deserialize as Place
+local place = roblox.deserializePlace(rbxl)
+check(place.ClassName == "DataModel", "deserializePlace returns DataModel")
+local pRs = place:GetService("ReplicatedStorage")
+local cfg = pRs:FindFirstChild("Config")
+local flr = pRs:FindFirstChild("Floor")
+check(cfg ~= nil and cfg.ClassName == "ModuleScript" and cfg.Source == srcCode, "binary ModuleScript.Source")
+check(flr ~= nil and flr.ClassName == "Part", "binary Part hierarchy")
+check(flr.Size.X == 10 and flr.Size.Y == 1 and flr.Size.Z == 12, "binary Vector3 Size")
+check(flr.CFrame.X == 5 and flr.CFrame.Y == 6 and flr.CFrame.Z == 7, "binary CFrame position")
+check(flr.Position.X == 5 and flr.Position.Y == 6 and flr.Position.Z == 7, "binary CFrame synced Position")
+check(math.abs(flr.Color.R - 1) < 1e-3 and flr.Color.G == 0 and math.abs(flr.Color.B - 128 / 255) < 1e-3, "binary Color3uint8 -> Color")
+check(flr:HasTag("solid") and flr:HasTag("ground") and #flr:GetTags() == 2, "binary Tags")
+check(flr:GetAttribute("greeting") == "hi", "binary string attribute")
+check(flr:GetAttribute("power") == 42.5, "binary number attribute")
+check(flr:GetAttribute("active") == true, "binary bool attribute")
+local offAttr = flr:GetAttribute("offset")
+check(offAttr ~= nil and offAttr.X == 1 and offAttr.Y == 2 and offAttr.Z == 3, "binary Vector3 attribute")
+
+-- Deserialize as Model
+local roots = roblox.deserializeModel(rbxl)
+check(#roots == 1 and roots[1].Name == "ReplicatedStorage", "deserializeModel returns root array")
+check(#roots[1]:GetDescendants() == 2, "deserializeModel descendants count")
+check(roots[1]:FindFirstChild("Config", true).Source == srcCode, "deserializeModel ModuleScript.Source")
+
+print(string.format("rbxl binary tests: %d passed, %d failed", passed, failed))
+if failed > 0 then
+	process.exit(1)
+end

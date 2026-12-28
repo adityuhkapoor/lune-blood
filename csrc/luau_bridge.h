@@ -63,6 +63,7 @@ int32_t lb_run_script(
 void lb_mark_side_effect(void);
 int32_t lb_had_side_effect(void);
 void lb_flush_stdio(void);
+size_t lb_last_fallback_reason(uint8_t* dst, size_t cap);
 
 // Replace current process with `bin_path` and packed argv ([len:u32, bytes]...).
 // Only returns (non-zero) if execv fails.
@@ -155,6 +156,9 @@ enum LbHostOp {
     LB_OP_NET_REQUEST         = 110, // req: json {url, method, headers, body} -> resp: json {ok, statusCode, statusMessage, headers, body}
     LB_OP_NET_URL_ENCODE      = 111, // req: [binary:u8, text...] -> resp: encoded
     LB_OP_NET_URL_DECODE      = 112, // req: [binary:u8, text...] -> resp: decoded
+
+    // @lune/roblox binary deserializer (120..129)
+    LB_OP_RBXL_DESERIALIZE    = 120, // req: raw .rbxl/.rbxm bytes -> resp: "RBXB" v1 wire buffer
 };
 
 #ifdef __cplusplus

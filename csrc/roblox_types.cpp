@@ -10,6 +10,7 @@
 // with native-speed Luau CodeGen JIT compilation (so Vector3/CFrame/Instance
 // math & methods compile straight to native ARM64/x86-64 machine code!).
 static const char* kRobloxModuleSource = R"LUAU(
+local _deserializeBinary = ...
 local roblox = {}
 
 -- ---------------------------------------------------------------------------
@@ -33,11 +34,37 @@ local function classAncestry(className: string): { string }
 	elseif className == "ScreenGui" or className == "SurfaceGui" or className == "BillboardGui" then
 		table.insert(chain, "LayerCollector")
 		table.insert(chain, "GuiBase2d")
+	elseif className == "StringValue" or className == "NumberValue" or className == "IntValue" or className == "BoolValue" or className == "ObjectValue" or className == "Color3Value" or className == "Vector3Value" or className == "CFrameValue" then
+		table.insert(chain, "ValueBase")
+	elseif className == "DataModel" then
+		table.insert(chain, "ServiceProvider")
 	end
 	if className ~= "Instance" then
 		table.insert(chain, "Instance")
 	end
 	return chain
+end
+
+local function isBasePartClass(className: string): boolean
+	return className == "Part"
+		or className == "MeshPart"
+		or className == "WedgePart"
+		or className == "CornerWedgePart"
+		or className == "TrussPart"
+		or className == "Seat"
+		or className == "VehicleSeat"
+		or className == "SpawnLocation"
+end
+
+local function isGuiObjectClass(className: string): boolean
+	return className == "Frame"
+		or className == "TextLabel"
+		or className == "TextButton"
+		or className == "TextBox"
+		or className == "ImageLabel"
+		or className == "ImageButton"
+		or className == "ScrollingFrame"
+		or className == "CanvasGroup"
 end
 
 function roblox.implementMethod(className: string, methodName: string, callback: (...any) -> ...any)
@@ -825,6 +852,35 @@ function InstanceMethods:FindFirstAncestor(name: string)
 	end
 	return nil
 end
+function InstanceMethods:FindFirstAncestorOfClass(cls: string)
+	local p = rawget(self, "_parent")
+	while p do
+		if rawget(p, "_className") == cls then return p end
+		p = rawget(p, "_parent")
+	end
+	return nil
+end
+function InstanceMethods:FindFirstAncestorWhichIsA(cls: string)
+	local p = rawget(self, "_parent")
+	while p do
+		if p:IsA(cls) then return p end
+		p = rawget(p, "_parent")
+	end
+	return nil
+end
+function InstanceMethods:GetPropertyChangedSignal(_prop: string)
+	local function mkConn()
+		return {
+			Connected = true,
+			Disconnect = function(c) c.Connected = false end,
+		}
+	end
+	return {
+		Connect = function() return mkConn() end,
+		Once = function() return mkConn() end,
+		Wait = function() end,
+	}
+end
 function InstanceMethods:IsA(cls: string)
 	for _, c in ipairs(classAncestry(rawget(self, "_className"))) do
 		if c == cls then return true end
@@ -846,6 +902,9 @@ function InstanceMethods:GetFullName()
 	local parts = {}
 	local cur = self
 	while cur do
+		if rawget(cur, "_className") == "DataModel" and cur ~= self then
+			break
+		end
 		table.insert(parts, 1, rawget(cur, "_name"))
 		cur = rawget(cur, "_parent")
 	end
@@ -940,7 +999,8 @@ InstanceMT.__newindex = function(self, k, v)
 		setParent(self, v)
 		return
 	end
-	local chain = classAncestry(rawget(self, "_className"))
+	local cls = rawget(self, "_className")
+	local chain = classAncestry(cls)
 	for _, c in ipairs(chain) do
 		local pm = customProps[c]
 		if pm and pm[k] and pm[k].set then
@@ -948,7 +1008,29 @@ InstanceMT.__newindex = function(self, k, v)
 			return
 		end
 	end
-	rawget(self, "_props")[k] = v
+	local props = rawget(self, "_props")
+	if isBasePartClass(cls) then
+		if k == "CFrame" and type(v) == "table" and getmetatable(v) == CFrameMT then
+			props.CFrame = v
+			props.Position = newVector3(v.X, v.Y, v.Z)
+			return
+		elseif k == "Position" and type(v) == "table" and getmetatable(v) == Vector3MT then
+			props.Position = v
+			local cur = props.CFrame
+			if type(cur) == "table" and getmetatable(cur) == CFrameMT then
+				props.CFrame = mkCFrame(
+					v.X, v.Y, v.Z,
+					cur._r00, cur._r01, cur._r02,
+					cur._r10, cur._r11, cur._r12,
+					cur._r20, cur._r21, cur._r22
+				)
+			else
+				props.CFrame = mkCFrame(v.X, v.Y, v.Z, 1, 0, 0, 0, 1, 0, 0, 0, 1)
+			end
+			return
+		end
+	end
+	props[k] = v
 end
 
 InstanceMT.__tostring = function(self) return rawget(self, "_name") end
@@ -963,15 +1045,66 @@ newInstance = function(className: string, parent: any?)
 		_attrs = {},
 		_tags = {},
 	}, InstanceMT)
-	if className == "Part" or className == "MeshPart" or className == "WedgePart" then
-		rawget(inst, "_props").CFrame = roblox.CFrame.identity
-		rawget(inst, "_props").Position = newVector3(0, 0, 0)
-		rawget(inst, "_props").Size = newVector3(4, 1, 2)
-		rawget(inst, "_props").Anchored = false
-		rawget(inst, "_props").CanCollide = true
-		rawget(inst, "_props").Transparency = 0
+	local props = rawget(inst, "_props")
+	if isBasePartClass(className) then
+		props.CFrame = roblox.CFrame.identity
+		props.Position = newVector3(0, 0, 0)
+		props.Size = newVector3(4, 1, 2)
+		props.Orientation = newVector3(0, 0, 0)
+		props.Color = roblox.Color3.fromRGB(163, 162, 165)
+		props.BrickColor = roblox.BrickColor.new(194)
+		props.Material = roblox.Enum.Material.Plastic
+		props.Anchored = false
+		props.CanCollide = true
+		props.CanTouch = true
+		props.CanQuery = true
+		props.CastShadow = true
+		props.Massless = false
+		props.Locked = false
+		props.Transparency = 0
+		props.Reflectance = 0
+		props.RootPriority = 0
+		props.PivotOffset = roblox.CFrame.identity
+		if className == "Part" then
+			props.Shape = roblox.Enum.PartType.Block
+		elseif className == "MeshPart" then
+			props.MeshId = ""
+			props.TextureID = ""
+		end
+	elseif className == "Model" then
+		props.PrimaryPart = nil
+		props.WorldPivot = roblox.CFrame.identity
 	elseif className == "Script" or className == "LocalScript" or className == "ModuleScript" then
-		rawget(inst, "_props").Source = ""
+		props.Source = ""
+		props.Disabled = false
+		props.Enabled = true
+	elseif isGuiObjectClass(className) then
+		props.Size = newUDim2(0, 0, 0, 0)
+		props.Position = newUDim2(0, 0, 0, 0)
+		props.AnchorPoint = newVector2(0, 0)
+		props.BackgroundColor3 = roblox.Color3.fromRGB(163, 162, 165)
+		props.BackgroundTransparency = 0
+		props.BorderSizePixel = 1
+		props.Visible = true
+		props.ZIndex = 1
+		props.LayoutOrder = 0
+		if className == "TextLabel" or className == "TextButton" or className == "TextBox" then
+			props.Text = ""
+		end
+	elseif className == "StringValue" then
+		props.Value = ""
+	elseif className == "NumberValue" or className == "IntValue" then
+		props.Value = 0
+	elseif className == "BoolValue" then
+		props.Value = false
+	elseif className == "ObjectValue" then
+		props.Value = nil
+	elseif className == "Color3Value" then
+		props.Value = newColor3(0, 0, 0)
+	elseif className == "Vector3Value" then
+		props.Value = newVector3(0, 0, 0)
+	elseif className == "CFrameValue" then
+		props.Value = roblox.CFrame.identity
 	end
 	if parent then setParent(inst, parent) end
 	return inst
@@ -1112,8 +1245,34 @@ local function parseXmlItems(xml: string)
 	return roots
 end
 
+local _rbxlCtors = {
+	newInstance = newInstance,
+	setParent = setParent,
+	newVector2 = newVector2,
+	newVector3 = newVector3,
+	mkCFrame = mkCFrame,
+	newColor3 = newColor3,
+	newUDim = newUDim,
+	newUDim2 = newUDim2,
+	newBrickColor = roblox.BrickColor.new,
+	newNumberRange = roblox.NumberRange.new,
+	newNumberSequence = roblox.NumberSequence.new,
+	newNSK = roblox.NumberSequenceKeypoint.new,
+	newColorSequence = roblox.ColorSequence.new,
+	newCSK = roblox.ColorSequenceKeypoint.new,
+	newRect = roblox.Rect.new,
+	newRay = roblox.Ray.new,
+	newPhysProps = roblox.PhysicalProperties.new,
+	newFont = roblox.Font.new,
+	Enum = roblox.Enum,
+	isBasePartClass = isBasePartClass,
+}
+
 function roblox.deserializeModel(contents: string)
 	if string.sub(contents, 1, 8) == "<roblox!" then
+		if _deserializeBinary then
+			return _deserializeBinary(contents, false, _rbxlCtors)
+		end
 		if __lb_trigger_fallback then __lb_trigger_fallback("roblox.deserializeModel binary") end
 	end
 	return parseXmlItems(contents)
@@ -1121,10 +1280,13 @@ end
 
 function roblox.deserializePlace(contents: string)
 	if string.sub(contents, 1, 8) == "<roblox!" then
+		if _deserializeBinary then
+			return _deserializeBinary(contents, true, _rbxlCtors)
+		end
 		if __lb_trigger_fallback then __lb_trigger_fallback("roblox.deserializePlace binary") end
 	end
 	local dm = newInstance("DataModel")
-	dm.Name = "Place"
+	dm.Name = "DataModel"
 	for _, inst in ipairs(parseXmlItems(contents)) do
 		setParent(inst, dm)
 	end
@@ -1151,6 +1313,7 @@ int lb_open_roblox(lua_State* L) {
         lua_error(L);
         return 0;
     }
-    lua_call(L, 0, 1);
+    lua_pushcfunction(L, lb_rbxl_deserialize_lua, "__lb_rbxl_deserialize");
+    lua_call(L, 1, 1);
     return 1;
 }

@@ -97,6 +97,7 @@ struct RuntimeCtx {
 };
 
 static thread_local RuntimeCtx* tl_active_ctx = nullptr;
+static thread_local std::string tl_last_fallback_reason;
 
 struct ActiveCtxGuard {
     RuntimeCtx* prev;
@@ -2125,8 +2126,10 @@ int32_t lb_run_script(
     }
 
     if (ctx.fallback && !ctx.had_side_effect) {
+        tl_last_fallback_reason = ctx.fallback_reason;
         rc = LB_RC_FALLBACK;
     } else if (ctx.fallback_blocked || (ctx.fallback && ctx.had_side_effect)) {
+        tl_last_fallback_reason = ctx.fallback_reason;
         if (!ctx.fallback_blocked) {
             fprintf(
                 stderr,
@@ -2160,6 +2163,13 @@ int32_t lb_had_side_effect(void) {
     return (tl_active_ctx && tl_active_ctx->had_side_effect) ? 1 : 0;
 }
 
+size_t lb_last_fallback_reason(uint8_t* dst, size_t cap) {
+    if (!dst || cap == 0) return tl_last_fallback_reason.size();
+    size_t n = tl_last_fallback_reason.size() < cap ? tl_last_fallback_reason.size() : cap;
+    if (n > 0) memcpy(dst, tl_last_fallback_reason.data(), n);
+    return n;
+}
+
 int32_t lb_execv(
     const uint8_t* bin_path,
     size_t bin_path_len,
@@ -2191,3 +2201,597 @@ int32_t lb_execv(
 }
 
 } // extern "C"
+
+// ---------------------------------------------------------------------------
+// @lune/roblox binary .rbxl/.rbxm hydrator (calls Blood host op 120)
+// ---------------------------------------------------------------------------
+namespace {
+
+inline uint16_t rbxb_u16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+inline int16_t rbxb_i16(const uint8_t* p) {
+    return static_cast<int16_t>(rbxb_u16(p));
+}
+
+inline uint32_t rbxb_u32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0])
+        | (static_cast<uint32_t>(p[1]) << 8)
+        | (static_cast<uint32_t>(p[2]) << 16)
+        | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+inline int32_t rbxb_i32(const uint8_t* p) {
+    return static_cast<int32_t>(rbxb_u32(p));
+}
+
+inline int64_t rbxb_i64(const uint8_t* p) {
+    uint64_t lo = rbxb_u32(p);
+    uint64_t hi = rbxb_u32(p + 4);
+    return static_cast<int64_t>(lo | (hi << 32));
+}
+
+inline float rbxb_f32(const uint8_t* p) {
+    float f = 0.0f;
+    memcpy(&f, p, 4);
+    return f;
+}
+
+inline double rbxb_f64(const uint8_t* p) {
+    double d = 0.0;
+    memcpy(&d, p, 8);
+    return d;
+}
+
+enum RbxbTag : uint8_t {
+    RBXB_NIL = 0,
+    RBXB_BOOL = 1,
+    RBXB_I32 = 2,
+    RBXB_I64 = 3,
+    RBXB_F32 = 4,
+    RBXB_F64 = 5,
+    RBXB_STR_RAW = 6,
+    RBXB_VEC2 = 7,
+    RBXB_VEC3 = 8,
+    RBXB_CFRAME = 9,
+    RBXB_COLOR3 = 10,
+    RBXB_UDIM = 11,
+    RBXB_UDIM2 = 12,
+    RBXB_BRICKCOLOR = 13,
+    RBXB_ENUM = 14,
+    RBXB_REF = 15,
+    RBXB_VEC3I16 = 16,
+    RBXB_RECT = 17,
+    RBXB_NUMBER_RANGE = 18,
+    RBXB_RAY = 19,
+    RBXB_NUMBER_SEQ = 20,
+    RBXB_COLOR_SEQ = 21,
+    RBXB_PHYS_PROPS = 22,
+    RBXB_FONT = 23,
+    RBXB_FACES = 24,
+    RBXB_AXES = 25,
+    RBXB_COLOR3_U8 = 26,
+    RBXB_STR_ID = 27,
+    RBXB_ENUM_ITEM = 28,
+};
+
+bool rbxb_push_value(
+    lua_State* L,
+    uint8_t tag,
+    const uint8_t* data,
+    size_t len,
+    size_t& off,
+    int ctors_idx,
+    int inst_tbl_idx,
+    const std::vector<std::string>& strs
+) {
+    switch (tag) {
+        case RBXB_NIL:
+            lua_pushnil(L);
+            return true;
+        case RBXB_BOOL:
+            if (off + 1 > len) return false;
+            lua_pushboolean(L, data[off++] != 0);
+            return true;
+        case RBXB_I32:
+            if (off + 4 > len) return false;
+            lua_pushnumber(L, static_cast<double>(rbxb_i32(data + off)));
+            off += 4;
+            return true;
+        case RBXB_I64:
+            if (off + 8 > len) return false;
+            lua_pushnumber(L, static_cast<double>(rbxb_i64(data + off)));
+            off += 8;
+            return true;
+        case RBXB_F32:
+            if (off + 4 > len) return false;
+            lua_pushnumber(L, static_cast<double>(rbxb_f32(data + off)));
+            off += 4;
+            return true;
+        case RBXB_F64:
+            if (off + 8 > len) return false;
+            lua_pushnumber(L, rbxb_f64(data + off));
+            off += 8;
+            return true;
+        case RBXB_STR_RAW: {
+            if (off + 4 > len) return false;
+            uint32_t sl = rbxb_u32(data + off);
+            off += 4;
+            if (off + sl > len) return false;
+            lua_pushlstring(L, reinterpret_cast<const char*>(data + off), sl);
+            off += sl;
+            return true;
+        }
+        case RBXB_STR_ID: {
+            if (off + 4 > len) return false;
+            uint32_t sid = rbxb_u32(data + off);
+            off += 4;
+            if (sid < strs.size()) {
+                lua_pushlstring(L, strs[sid].data(), strs[sid].size());
+            } else {
+                lua_pushliteral(L, "");
+            }
+            return true;
+        }
+        case RBXB_VEC2: {
+            if (off + 8 > len) return false;
+            lua_getfield(L, ctors_idx, "newVector2");
+            lua_pushnumber(L, rbxb_f32(data + off));
+            lua_pushnumber(L, rbxb_f32(data + off + 4));
+            off += 8;
+            lua_call(L, 2, 1);
+            return true;
+        }
+        case RBXB_VEC3: {
+            if (off + 12 > len) return false;
+            lua_getfield(L, ctors_idx, "newVector3");
+            lua_pushnumber(L, rbxb_f32(data + off));
+            lua_pushnumber(L, rbxb_f32(data + off + 4));
+            lua_pushnumber(L, rbxb_f32(data + off + 8));
+            off += 12;
+            lua_call(L, 3, 1);
+            return true;
+        }
+        case RBXB_CFRAME: {
+            if (off + 48 > len) return false;
+            lua_getfield(L, ctors_idx, "mkCFrame");
+            for (int i = 0; i < 12; ++i) {
+                lua_pushnumber(L, rbxb_f32(data + off + static_cast<size_t>(i) * 4));
+            }
+            off += 48;
+            lua_call(L, 12, 1);
+            return true;
+        }
+        case RBXB_COLOR3: {
+            if (off + 12 > len) return false;
+            lua_getfield(L, ctors_idx, "newColor3");
+            lua_pushnumber(L, rbxb_f32(data + off));
+            lua_pushnumber(L, rbxb_f32(data + off + 4));
+            lua_pushnumber(L, rbxb_f32(data + off + 8));
+            off += 12;
+            lua_call(L, 3, 1);
+            return true;
+        }
+        case RBXB_COLOR3_U8: {
+            if (off + 3 > len) return false;
+            lua_getfield(L, ctors_idx, "newColor3");
+            lua_pushnumber(L, static_cast<double>(data[off]) / 255.0);
+            lua_pushnumber(L, static_cast<double>(data[off + 1]) / 255.0);
+            lua_pushnumber(L, static_cast<double>(data[off + 2]) / 255.0);
+            off += 3;
+            lua_call(L, 3, 1);
+            return true;
+        }
+        case RBXB_UDIM: {
+            if (off + 8 > len) return false;
+            lua_getfield(L, ctors_idx, "newUDim");
+            lua_pushnumber(L, rbxb_f32(data + off));
+            lua_pushnumber(L, static_cast<double>(rbxb_i32(data + off + 4)));
+            off += 8;
+            lua_call(L, 2, 1);
+            return true;
+        }
+        case RBXB_UDIM2: {
+            if (off + 16 > len) return false;
+            lua_getfield(L, ctors_idx, "newUDim2");
+            lua_pushnumber(L, rbxb_f32(data + off));
+            lua_pushnumber(L, static_cast<double>(rbxb_i32(data + off + 4)));
+            lua_pushnumber(L, rbxb_f32(data + off + 8));
+            lua_pushnumber(L, static_cast<double>(rbxb_i32(data + off + 12)));
+            off += 16;
+            lua_call(L, 4, 1);
+            return true;
+        }
+        case RBXB_BRICKCOLOR: {
+            if (off + 4 > len) return false;
+            lua_getfield(L, ctors_idx, "newBrickColor");
+            lua_pushnumber(L, static_cast<double>(rbxb_u32(data + off)));
+            off += 4;
+            lua_call(L, 1, 1);
+            return true;
+        }
+        case RBXB_ENUM: {
+            if (off + 4 > len) return false;
+            lua_pushnumber(L, static_cast<double>(rbxb_u32(data + off)));
+            off += 4;
+            return true;
+        }
+        case RBXB_REF: {
+            if (off + 4 > len) return false;
+            int32_t tidx = rbxb_i32(data + off);
+            off += 4;
+            if (tidx >= 0) {
+                lua_rawgeti(L, inst_tbl_idx, tidx + 1);
+            } else {
+                lua_pushnil(L);
+            }
+            return true;
+        }
+        case RBXB_VEC3I16: {
+            if (off + 6 > len) return false;
+            lua_getfield(L, ctors_idx, "newVector3");
+            lua_pushnumber(L, static_cast<double>(rbxb_i16(data + off)));
+            lua_pushnumber(L, static_cast<double>(rbxb_i16(data + off + 2)));
+            lua_pushnumber(L, static_cast<double>(rbxb_i16(data + off + 4)));
+            off += 6;
+            lua_call(L, 3, 1);
+            return true;
+        }
+        case RBXB_RECT: {
+            if (off + 16 > len) return false;
+            lua_getfield(L, ctors_idx, "newRect");
+            lua_pushnumber(L, rbxb_f32(data + off));
+            lua_pushnumber(L, rbxb_f32(data + off + 4));
+            lua_pushnumber(L, rbxb_f32(data + off + 8));
+            lua_pushnumber(L, rbxb_f32(data + off + 12));
+            off += 16;
+            lua_call(L, 4, 1);
+            return true;
+        }
+        case RBXB_NUMBER_RANGE: {
+            if (off + 8 > len) return false;
+            lua_getfield(L, ctors_idx, "newNumberRange");
+            lua_pushnumber(L, rbxb_f32(data + off));
+            lua_pushnumber(L, rbxb_f32(data + off + 4));
+            off += 8;
+            lua_call(L, 2, 1);
+            return true;
+        }
+        case RBXB_RAY: {
+            if (off + 24 > len) return false;
+            lua_getfield(L, ctors_idx, "newRay");
+            lua_getfield(L, ctors_idx, "newVector3");
+            lua_pushnumber(L, rbxb_f32(data + off));
+            lua_pushnumber(L, rbxb_f32(data + off + 4));
+            lua_pushnumber(L, rbxb_f32(data + off + 8));
+            lua_call(L, 3, 1);
+            lua_getfield(L, ctors_idx, "newVector3");
+            lua_pushnumber(L, rbxb_f32(data + off + 12));
+            lua_pushnumber(L, rbxb_f32(data + off + 16));
+            lua_pushnumber(L, rbxb_f32(data + off + 20));
+            lua_call(L, 3, 1);
+            off += 24;
+            lua_call(L, 2, 1);
+            return true;
+        }
+        case RBXB_NUMBER_SEQ: {
+            if (off + 4 > len) return false;
+            uint32_t kc = rbxb_u32(data + off);
+            off += 4;
+            if (off + static_cast<size_t>(kc) * 12 > len) return false;
+            lua_getfield(L, ctors_idx, "newNumberSequence");
+            lua_createtable(L, static_cast<int>(kc), 0);
+            for (uint32_t k = 0; k < kc; ++k) {
+                lua_getfield(L, ctors_idx, "newNSK");
+                lua_pushnumber(L, rbxb_f32(data + off));
+                lua_pushnumber(L, rbxb_f32(data + off + 4));
+                lua_pushnumber(L, rbxb_f32(data + off + 8));
+                off += 12;
+                lua_call(L, 3, 1);
+                lua_rawseti(L, -2, static_cast<int>(k + 1));
+            }
+            lua_call(L, 1, 1);
+            return true;
+        }
+        case RBXB_COLOR_SEQ: {
+            if (off + 4 > len) return false;
+            uint32_t kc = rbxb_u32(data + off);
+            off += 4;
+            if (off + static_cast<size_t>(kc) * 16 > len) return false;
+            lua_getfield(L, ctors_idx, "newColorSequence");
+            lua_createtable(L, static_cast<int>(kc), 0);
+            for (uint32_t k = 0; k < kc; ++k) {
+                lua_getfield(L, ctors_idx, "newCSK");
+                lua_pushnumber(L, rbxb_f32(data + off));
+                lua_getfield(L, ctors_idx, "newColor3");
+                lua_pushnumber(L, rbxb_f32(data + off + 4));
+                lua_pushnumber(L, rbxb_f32(data + off + 8));
+                lua_pushnumber(L, rbxb_f32(data + off + 12));
+                lua_call(L, 3, 1);
+                off += 16;
+                lua_call(L, 2, 1);
+                lua_rawseti(L, -2, static_cast<int>(k + 1));
+            }
+            lua_call(L, 1, 1);
+            return true;
+        }
+        case RBXB_PHYS_PROPS: {
+            if (off + 1 > len) return false;
+            uint8_t custom = data[off++];
+            if (custom != 0) {
+                if (off + 20 > len) return false;
+                lua_getfield(L, ctors_idx, "newPhysProps");
+                for (int i = 0; i < 5; ++i) {
+                    lua_pushnumber(L, rbxb_f32(data + off + static_cast<size_t>(i) * 4));
+                }
+                off += 20;
+                lua_call(L, 5, 1);
+            } else {
+                lua_pushnil(L);
+            }
+            return true;
+        }
+        case RBXB_FONT: {
+            if (off + 4 > len) return false;
+            uint32_t fl = rbxb_u32(data + off);
+            off += 4;
+            if (off + fl + 3 > len) return false;
+            lua_getfield(L, ctors_idx, "newFont");
+            lua_pushlstring(L, reinterpret_cast<const char*>(data + off), fl);
+            off += fl;
+            uint16_t weight = rbxb_u16(data + off);
+            uint8_t style = data[off + 2];
+            off += 3;
+            lua_pushnumber(L, static_cast<double>(weight));
+            lua_pushnumber(L, static_cast<double>(style));
+            lua_call(L, 3, 1);
+            return true;
+        }
+        case RBXB_FACES:
+        case RBXB_AXES:
+            if (off + 1 > len) return false;
+            lua_pushnumber(L, static_cast<double>(data[off++]));
+            return true;
+        case RBXB_ENUM_ITEM: {
+            if (off + 8 > len) return false;
+            uint32_t ename_id = rbxb_u32(data + off);
+            uint32_t eval = rbxb_u32(data + off + 4);
+            off += 8;
+            lua_getfield(L, ctors_idx, "Enum");
+            if (ename_id < strs.size()) {
+                lua_getfield(L, -1, strs[ename_id].c_str());
+                lua_remove(L, -2);
+                // Return EnumItem table keyed by numeric value fallback
+                char buf[32];
+                snprintf(buf, sizeof(buf), "Value%u", eval);
+                lua_getfield(L, -1, buf);
+                lua_remove(L, -2);
+            } else {
+                lua_pop(L, 1);
+                lua_pushnumber(L, static_cast<double>(eval));
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+} // namespace
+
+int lb_rbxl_deserialize_lua(lua_State* L) {
+    size_t in_len = 0;
+    const uint8_t* in_ptr = nullptr;
+    if (lua_isbuffer(L, 1)) {
+        in_ptr = static_cast<const uint8_t*>(lua_tobuffer(L, 1, &in_len));
+    } else {
+        in_ptr = reinterpret_cast<const uint8_t*>(luaL_checklstring(L, 1, &in_len));
+    }
+    bool as_place = lua_toboolean(L, 2) != 0;
+    luaL_checktype(L, 3, LUA_TTABLE);
+    int ctors_idx = 3;
+
+    std::string wire;
+    if (host_call(LB_OP_RBXL_DESERIALIZE, in_ptr, in_len, wire) != 0) {
+        luaL_error(L, "%s", wire.c_str());
+        return 0;
+    }
+
+    const uint8_t* d = reinterpret_cast<const uint8_t*>(wire.data());
+    size_t n = wire.size();
+    if (n < 28 || memcmp(d, "RBXB", 4) != 0 || rbxb_u32(d + 4) != 1) {
+        luaL_error(L, "Invalid RBXB wire buffer from binary deserializer");
+        return 0;
+    }
+
+    uint32_t str_count = rbxb_u32(d + 8);
+    uint32_t inst_count = rbxb_u32(d + 12);
+    uint32_t prop_count = rbxb_u32(d + 16);
+    uint32_t attr_count = rbxb_u32(d + 20);
+    uint32_t tag_count = rbxb_u32(d + 24);
+    size_t off = 28;
+
+    std::vector<std::string> strs;
+    strs.reserve(str_count);
+    for (uint32_t i = 0; i < str_count; ++i) {
+        if (off + 4 > n) {
+            luaL_error(L, "Truncated RBXB string table");
+            return 0;
+        }
+        uint32_t sl = rbxb_u32(d + off);
+        off += 4;
+        if (off + sl > n) {
+            luaL_error(L, "Truncated RBXB string entry");
+            return 0;
+        }
+        strs.emplace_back(reinterpret_cast<const char*>(d + off), sl);
+        off += sl;
+    }
+
+    // Create all Instance objects and store them in a Lua table [1..inst_count].
+    lua_createtable(L, static_cast<int>(inst_count), 0);
+    int inst_tbl_idx = lua_gettop(L);
+    std::vector<int32_t> parent_idxs;
+    parent_idxs.reserve(inst_count);
+
+    lua_getfield(L, ctors_idx, "newInstance");
+    int new_inst_idx = lua_gettop(L);
+
+    for (uint32_t i = 0; i < inst_count; ++i) {
+        if (off + 16 > n) {
+            luaL_error(L, "Truncated RBXB instance table");
+            return 0;
+        }
+        // int32_t referent = rbxb_i32(d + off);
+        int32_t pidx = rbxb_i32(d + off + 4);
+        uint32_t cname_id = rbxb_u32(d + off + 8);
+        uint32_t name_id = rbxb_u32(d + off + 12);
+        off += 16;
+        parent_idxs.push_back(pidx);
+
+        lua_pushvalue(L, new_inst_idx);
+        const std::string& cname = cname_id < strs.size() ? strs[cname_id] : strs[0];
+        lua_pushlstring(L, cname.data(), cname.size());
+        lua_call(L, 1, 1);
+
+        if (name_id < strs.size()) {
+            const std::string& nm = strs[name_id];
+            lua_pushlstring(L, nm.data(), nm.size());
+            lua_setfield(L, -2, "_name");
+        }
+        lua_rawseti(L, inst_tbl_idx, static_cast<int>(i + 1));
+    }
+    lua_pop(L, 1); // pop newInstance
+
+    // Parent tree linking + collect roots
+    lua_createtable(L, 16, 0);
+    int roots_idx = lua_gettop(L);
+    int root_n = 0;
+    lua_getfield(L, ctors_idx, "setParent");
+    int set_parent_idx = lua_gettop(L);
+
+    for (uint32_t i = 0; i < inst_count; ++i) {
+        int32_t pidx = parent_idxs[i];
+        if (pidx >= 0 && static_cast<uint32_t>(pidx) < inst_count) {
+            lua_pushvalue(L, set_parent_idx);
+            lua_rawgeti(L, inst_tbl_idx, static_cast<int>(i + 1));
+            lua_rawgeti(L, inst_tbl_idx, pidx + 1);
+            lua_call(L, 2, 0);
+        } else {
+            lua_rawgeti(L, inst_tbl_idx, static_cast<int>(i + 1));
+            lua_rawseti(L, roots_idx, ++root_n);
+        }
+    }
+    lua_pop(L, 1); // pop setParent
+
+    // Hydrate properties (via direct _props write + BasePart CFrame/Position sync)
+    for (uint32_t i = 0; i < prop_count; ++i) {
+        if (off + 9 > n) {
+            luaL_error(L, "Truncated RBXB property header");
+            return 0;
+        }
+        uint32_t inst_i = rbxb_u32(d + off);
+        uint32_t pname_id = rbxb_u32(d + off + 4);
+        uint8_t tag = d[off + 8];
+        off += 9;
+
+        if (!rbxb_push_value(L, tag, d, n, off, ctors_idx, inst_tbl_idx, strs)) {
+            luaL_error(L, "Malformed RBXB property value (tag=%u)", static_cast<unsigned>(tag));
+            return 0;
+        }
+        if (inst_i < inst_count && pname_id < strs.size()) {
+            const std::string& pname = strs[pname_id];
+            lua_rawgeti(L, inst_tbl_idx, static_cast<int>(inst_i + 1));
+            lua_pushliteral(L, "_props");
+            lua_rawget(L, -2);
+            lua_pushlstring(L, pname.data(), pname.size());
+            lua_pushvalue(L, -4); // value
+            lua_rawset(L, -3);
+            // Keep Position synced when binary CFrame is hydrated directly
+            if (pname == "CFrame" && tag == RBXB_CFRAME) {
+                int val_idx = lua_gettop(L) - 2; // stack: [..., value, inst, _props]
+                lua_getfield(L, ctors_idx, "newVector3");
+                lua_getfield(L, val_idx, "X");
+                lua_getfield(L, val_idx, "Y");
+                lua_getfield(L, val_idx, "Z");
+                lua_call(L, 3, 1);
+                lua_setfield(L, -2, "Position");
+            }
+            lua_pop(L, 3); // _props, inst, value
+        } else {
+            lua_pop(L, 1);
+        }
+    }
+
+    // Hydrate attributes
+    for (uint32_t i = 0; i < attr_count; ++i) {
+        if (off + 9 > n) {
+            luaL_error(L, "Truncated RBXB attribute header");
+            return 0;
+        }
+        uint32_t inst_i = rbxb_u32(d + off);
+        uint32_t key_id = rbxb_u32(d + off + 4);
+        uint8_t tag = d[off + 8];
+        off += 9;
+
+        if (!rbxb_push_value(L, tag, d, n, off, ctors_idx, inst_tbl_idx, strs)) {
+            luaL_error(L, "Malformed RBXB attribute value (tag=%u)", static_cast<unsigned>(tag));
+            return 0;
+        }
+        if (inst_i < inst_count && key_id < strs.size()) {
+            const std::string& key = strs[key_id];
+            lua_rawgeti(L, inst_tbl_idx, static_cast<int>(inst_i + 1));
+            lua_pushliteral(L, "_attrs");
+            lua_rawget(L, -2);
+            lua_pushlstring(L, key.data(), key.size());
+            lua_pushvalue(L, -4);
+            lua_rawset(L, -3);
+            lua_pop(L, 3);
+        } else {
+            lua_pop(L, 1);
+        }
+    }
+
+    // Hydrate tags
+    for (uint32_t i = 0; i < tag_count; ++i) {
+        if (off + 8 > n) {
+            luaL_error(L, "Truncated RBXB tag entry");
+            return 0;
+        }
+        uint32_t inst_i = rbxb_u32(d + off);
+        uint32_t tag_id = rbxb_u32(d + off + 4);
+        off += 8;
+        if (inst_i < inst_count && tag_id < strs.size()) {
+            const std::string& t = strs[tag_id];
+            lua_rawgeti(L, inst_tbl_idx, static_cast<int>(inst_i + 1));
+            lua_pushliteral(L, "_tags");
+            lua_rawget(L, -2);
+            lua_pushlstring(L, t.data(), t.size());
+            lua_pushboolean(L, 1);
+            lua_rawset(L, -3);
+            lua_pop(L, 2);
+        }
+    }
+
+    if (as_place) {
+        lua_getfield(L, ctors_idx, "newInstance");
+        lua_pushliteral(L, "DataModel");
+        lua_call(L, 1, 1);
+        int dm_idx = lua_gettop(L);
+        lua_pushliteral(L, "DataModel");
+        lua_setfield(L, dm_idx, "_name");
+        lua_getfield(L, ctors_idx, "setParent");
+        int sp_idx = lua_gettop(L);
+        for (int r = 1; r <= root_n; ++r) {
+            lua_pushvalue(L, sp_idx);
+            lua_rawgeti(L, roots_idx, r);
+            lua_pushvalue(L, dm_idx);
+            lua_call(L, 2, 0);
+        }
+        lua_pop(L, 1); // pop setParent
+        return 1; // DataModel
+    }
+
+    return 1; // roots table
+}

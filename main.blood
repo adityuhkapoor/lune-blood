@@ -87,9 +87,32 @@ priv fn exit_flushed(code: u8) needs { std.sys.Process, LuauBridge } {
     std.sys.Process.exit(code)
 }
 
-priv fn exec_fallback(argv: [str], reason: str)
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, LuauBridge }
+priv fn get_last_fallback_reason(fallback: str) -> str needs { LuauBridge } {
+    let buf = std.bytes.Bytes.zeroed(256u64)
+    let n = LuauBridge.last_fallback_reason(mut buf.slice_mut(0u64, 256u64))
+    if n == 0u64 {
+        return fallback.clone()
+    }
+    let slice = buf.view_of()
+    let s = try {
+        std.text.from_utf8_slice(slice[0u64..n])?
+    } catch {
+        std.Malformed { .. } => fallback.clone(),
+    }
+    if s.is_empty() { fallback.clone() } else { s }
+}
+
+priv fn exec_fallback(
+    argv: [str],
+    mode: str,
+    reason: str,
+    script_label: str,
+    start_ns: u64
+)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, LuauBridge }
 {
+    let elapsed_us = (std.perf.now_ns() - start_ns) / 1_000u64
+    fallback_record(mode, reason, script_label, elapsed_us)
     LuauBridge.flush_stdio()
     match find_real_lune() {
         .Some(real_bin) => {
@@ -106,7 +129,7 @@ priv fn exec_fallback(argv: [str], reason: str)
 }
 
 priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let b = std.bytes.Bytes.with_capacity(512u64)
+    let b = std.bytes.Bytes.with_capacity(768u64)
     b.push_str("lune-blood ${VERSION} — High-performance Luau runtime written in Blood (Luau ${LUAU_VERSION})\n\n")
     b.push_str("USAGE:\n")
     b.push_str("  lune-blood run [OPTIONS] <SCRIPT> [-- <ARGS>...]\n")
@@ -114,6 +137,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     b.push_str("  lune-blood batch [OPTIONS] <SCRIPT1> <SCRIPT2>...\n")
     b.push_str("  lune-blood list\n")
     b.push_str("  lune-blood cache <stats|clear>\n")
+    b.push_str("  lune-blood fallback-stats [--json] [--clear]   (alias: gaps)\n")
     b.push_str("  lune-blood --version | -V\n")
     b.push_str("  lune-blood --help | -h\n\n")
     b.push_str("OPTIONS:\n")
@@ -121,11 +145,14 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     b.push_str("  --no-cache       Bypass persistent BLAKE3 bytecode disk cache\n")
     b.push_str("  -j, --jobs N     Worker concurrency for `batch` (default: adaptive CPU cores)\n\n")
     b.push_str("ENVIRONMENT:\n")
-    b.push_str("  LUNE_BLOOD_JIT=0           Disable native codegen\n")
-    b.push_str("  LUNE_BLOOD_NO_CACHE=1      Disable bytecode disk cache\n")
-    b.push_str("  LUNE_BLOOD_CACHE_DIR=DIR   Override bytecode cache directory\n")
-    b.push_str("  LUNE_BLOOD_REAL_BIN=PATH   Upstream lune binary for transparent fallback\n")
-    b.push_str("  LUNE_BLOOD_PASSTHROUGH=1   Always exec upstream lune directly\n")
+    b.push_str("  LUNE_BLOOD_JIT=0               Disable native codegen\n")
+    b.push_str("  LUNE_BLOOD_NO_CACHE=1          Disable bytecode disk cache\n")
+    b.push_str("  LUNE_BLOOD_CACHE_DIR=DIR       Override bytecode cache directory\n")
+    b.push_str("  LUNE_BLOOD_REAL_BIN=PATH       Upstream lune binary for transparent fallback\n")
+    b.push_str("  LUNE_BLOOD_PASSTHROUGH=1       Always exec upstream lune directly\n")
+    b.push_str("  LUNE_BLOOD_UPSTREAM_ROBLOX=1   Delegate @lune/roblox scripts to upstream lune\n")
+    b.push_str("  LUNE_BLOOD_FALLBACK_LOG=PATH   Override JSONL fallback ledger path (0/off disables)\n")
+    b.push_str("  LUNE_BLOOD_FALLBACK_WARN=1     Print a 1-line stderr warning on fallback\n")
     std.sys.Stdio.write_out(b.view_of())?
 }
 
@@ -219,15 +246,54 @@ priv fn extract_require_strings(src: str) -> Vec<str> {
 }
 
 priv fn native_roblox_enabled() -> bool needs { std.sys.Env } {
-    match std.sys.Env.var("LUNE_BLOOD_NATIVE_ROBLOX") {
-        .Some(v) => v == "1" || v == "true" || v == "TRUE"
-        .None => false
+    match std.sys.Env.var("LUNE_BLOOD_UPSTREAM_ROBLOX") {
+        .Some(v) => {
+            if v == "1" || v == "true" || v == "TRUE" {
+                return false
+            }
+        }
+        .None => {}
     }
+    match std.sys.Env.var("LUNE_BLOOD_NATIVE_ROBLOX") {
+        .Some(v) => !(v == "0" || v == "false" || v == "FALSE")
+        .None => true
+    }
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+}
+
+priv fn contains_unprefixed(src: str, needle: str) -> bool {
+    let n = src.len()
+    let m = needle.len()
+    if m == 0u64 || m > n { return false }
+    let from: u64 = 0u64
+    while from + m <= n {
+        let hit_opt: Option<u64> = try {
+            .Some(src.find_from(needle, from)?)
+        } catch {
+            std.NotFound => .None,
+        }
+        match hit_opt {
+            .Some(idx) => {
+                if idx == 0u64 || !is_ident_byte(src.byte(idx - 1u64)) {
+                    return true
+                }
+                from = idx + 1u64
+            }
+            .None => { return false }
+        }
+    }
+    false
 }
 
 pub fn source_needs_upstream_reason(src: str, allow_native_roblox: bool) -> Option<str> {
     if !allow_native_roblox && src.contains("@lune/roblox") {
-        return .Some("@lune/roblox delegated to upstream lune until full property parity")
+        return .Some("@lune/roblox delegated to upstream lune via LUNE_BLOOD_UPSTREAM_ROBLOX=1")
     }
     if src.contains("process.create")
         || src.contains("process[\"create\"]")
@@ -247,12 +313,12 @@ pub fn source_needs_upstream_reason(src: str, allow_native_roblox: bool) -> Opti
     {
         return .Some("net.socket requires upstream lune")
     }
-    if src.contains("deserializePlace") || src.contains("serializePlace") {
+    if contains_unprefixed(src, "serializePlace") {
         if !src.contains(".rbxlx") {
             return .Some("binary roblox place serialization requires upstream lune")
         }
     }
-    if (src.contains("deserializeModel") || src.contains("serializeModel"))
+    if contains_unprefixed(src, "serializeModel")
         && (src.contains(".rbxm\"") || src.contains(".rbxm'"))
     {
         return .Some("binary roblox model serialization requires upstream lune")
@@ -475,9 +541,11 @@ priv fn cmd_batch(
 pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host } {
         provide { LuauBridge } {
+            let start_ns = std.perf.now_ns()
             let argv = std.os.args()
             if passthrough_enabled() {
-                exec_fallback(argv, "LUNE_BLOOD_PASSTHROUGH=1 requested")
+                let first_arg = if argv.len() > 0u64 { argv[0] } else { "passthrough" }
+                exec_fallback(argv, "passthrough", "LUNE_BLOOD_PASSTHROUGH=1 requested", first_arg, start_ns)
                 return
             }
             if argv.is_empty() {
@@ -486,7 +554,7 @@ pub fn main() fails { std.sys.IoError } {
             }
             let cmd = argv[0]
             if cmd == "setup" || cmd == "build" || cmd == "repl" {
-                exec_fallback(argv, "Subcommand '${cmd}' requires upstream lune")
+                exec_fallback(argv, "subcommand", "Subcommand '${cmd}' requires upstream lune", cmd, start_ns)
                 return
             }
             if cmd == "--version" || cmd == "-V" {
@@ -500,6 +568,16 @@ pub fn main() fails { std.sys.IoError } {
             }
             if cmd == "list" {
                 cmd_list()?
+                return
+            }
+            if cmd == "fallback-stats" || cmd == "gaps" {
+                let sub_args = Vec.new<str>()
+                let i: u64 = 1u64
+                while i < argv.len() {
+                    sub_args.push(argv[i].clone())
+                    i = i + 1u64
+                }
+                cmd_fallback_stats(sub_args)?
                 return
             }
             if cmd == "cache" {
@@ -549,7 +627,7 @@ pub fn main() fails { std.sys.IoError } {
                 match script_opt {
                     .Some(script_path) => {
                         if prescan_file_needs_upstream(script_path) is .Some(reason) {
-                            exec_fallback(argv, reason)
+                            exec_fallback(argv, "prescan", reason, script_path, start_ns)
                             return
                         }
                         let rc = run_file_path(
@@ -559,10 +637,14 @@ pub fn main() fails { std.sys.IoError } {
                             !no_cache && cache_enabled()
                         )
                         if rc == RC_FALLBACK {
-                            exec_fallback(argv, "Script uses an API delegated to upstream lune")
+                            let reason = get_last_fallback_reason("Script uses an API delegated to upstream lune")
+                            exec_fallback(argv, "runtime", reason, script_path, start_ns)
                             return
                         }
                         if rc == RC_FALLBACK_BLOCKED {
+                            let reason = get_last_fallback_reason("Fallback refused after side effects")
+                            let elapsed_us = (std.perf.now_ns() - start_ns) / 1_000u64
+                            fallback_record("blocked", reason, script_path, elapsed_us)
                             exit_flushed(2u8)
                         }
                         if rc != 0i32 {
@@ -601,7 +683,7 @@ pub fn main() fails { std.sys.IoError } {
                 match code_opt {
                     .Some(code) => {
                         if source_needs_upstream_reason(code, native_roblox_enabled()) is .Some(reason) {
-                            exec_fallback(argv, reason)
+                            exec_fallback(argv, "prescan", reason, "<eval>", start_ns)
                             return
                         }
                         let rc = run_eval_code(
@@ -611,10 +693,14 @@ pub fn main() fails { std.sys.IoError } {
                             !no_cache && cache_enabled()
                         )
                         if rc == RC_FALLBACK {
-                            exec_fallback(argv, "Eval uses an API delegated to upstream lune")
+                            let reason = get_last_fallback_reason("Eval uses an API delegated to upstream lune")
+                            exec_fallback(argv, "runtime", reason, "<eval>", start_ns)
                             return
                         }
                         if rc == RC_FALLBACK_BLOCKED {
+                            let reason = get_last_fallback_reason("Fallback refused after side effects")
+                            let elapsed_us = (std.perf.now_ns() - start_ns) / 1_000u64
+                            fallback_record("blocked", reason, "<eval>", elapsed_us)
                             exit_flushed(2u8)
                         }
                         if rc != 0i32 {
@@ -671,15 +757,19 @@ pub fn main() fails { std.sys.IoError } {
                 i = i + 1u64
             }
             if prescan_file_needs_upstream(cmd) is .Some(reason) {
-                exec_fallback(argv, reason)
+                exec_fallback(argv, "prescan", reason, cmd, start_ns)
                 return
             }
             let rc = run_file_path(cmd, script_args, jit_enabled(false), cache_enabled())
             if rc == RC_FALLBACK {
-                exec_fallback(argv, "Script uses an API delegated to upstream lune")
+                let reason = get_last_fallback_reason("Script uses an API delegated to upstream lune")
+                exec_fallback(argv, "runtime", reason, cmd, start_ns)
                 return
             }
             if rc == RC_FALLBACK_BLOCKED {
+                let reason = get_last_fallback_reason("Fallback refused after side effects")
+                let elapsed_us = (std.perf.now_ns() - start_ns) / 1_000u64
+                fallback_record("blocked", reason, cmd, elapsed_us)
                 exit_flushed(2u8)
             }
             if rc != 0i32 {

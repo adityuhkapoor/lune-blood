@@ -554,6 +554,17 @@ priv fn dispatch_inner(op: u32, req: [u8], out_handle: u64) -> i32
         }
     }
 
+    // --- @lune/roblox binary deserializer (120..129) ---
+    if op == 120u32 {
+        try {
+            let wire = rbxl_deserialize_binary(req)?
+            LuauBridge.outbuf_set(out_handle, wire)
+            return 0i32
+        } catch {
+            std.Malformed { at } => { return set_err(out_handle, "Invalid binary rbxl/rbxm data at byte ${at}") }
+        }
+    }
+
     set_err(out_handle, "Unknown host op ${op}")
 }
 
