@@ -68,6 +68,19 @@ check(jDec.name == "lune-blood" and jDec.count == 7 and jDec.tags[2] == "jit" an
 local jPretty = serde.encode("json", obj, true)
 check(string.find(jPretty, "\n") ~= nil, "serde json pretty")
 
+-- A compact encoding must be stable across table histories and sort each
+-- nested object. Escaping a key cannot change which value is looked up.
+local expected = [[{"a":{"b":3,"z":4},"arr":[3,1,2],"e\u0000x":1,"zero":0}]]
+local nested = { zero = 0, ["e\0x"] = 1, arr = { 3, 1, 2 }, a = { z = 4, b = 3 } }
+check(serde.encode("json", nested) == expected, "serde JSON keys sorted before escaping")
+local reordered = {}
+for i = 1, 32 do reordered["discard" .. i] = i end
+for i = 1, 32 do reordered["discard" .. i] = nil end
+reordered.a, reordered.arr, reordered["e\0x"], reordered.zero = { b = 3, z = 4 }, { 3, 1, 2 }, 1, 0
+check(serde.encode("json", reordered) == expected, "serde JSON independent of insertion history")
+check(serde.encode("json", { z = "end", a = { 8, 1, 7 } }, true) == serde.encode("json", { a = { 8, 1, 7 }, z = "end" }, true), "serde pretty JSON stable")
+check(serde.encode("json", { { b = 1, a = 2 }, { b = 3, a = 4 } }) == '[{"a":2,"b":1},{"a":4,"b":3}]', "serde array order unchanged")
+
 local tomlStr = serde.encode("toml", { app = "demo", version = 2 })
 local tomlDec = serde.decode("toml", tomlStr)
 check(tomlDec.app == "demo" and tomlDec.version == 2, "serde toml roundtrip")

@@ -412,6 +412,7 @@ static bool lua_to_json(lua_State* L, int idx, std::string& out, int depth, std:
             size_t count = 0;
             size_t max_i = 0;
             bool is_array = true;
+            std::vector<std::string> keys;
             lua_pushnil(L);
             while (lua_next(L, idx) != 0) {
                 lua_pop(L, 1);
@@ -426,6 +427,11 @@ static bool lua_to_json(lua_State* L, int idx, std::string& out, int depth, std:
                     }
                 } else {
                     is_array = false;
+                    if (lua_type(L, -1) == LUA_TSTRING) {
+                        size_t len = 0;
+                        const char* key = lua_tolstring(L, -1, &len);
+                        keys.emplace_back(key, len);
+                    }
                 }
             }
             if (count == 0) {
@@ -444,25 +450,21 @@ static bool lua_to_json(lua_State* L, int idx, std::string& out, int depth, std:
                 out.push_back(']');
                 return true;
             }
-            // Object: collect string keys and sort for deterministic output
+            // Luau hash iteration depends on table history. Order the unescaped
+            // keys by bytes, then fetch each value without invoking __index.
+            std::sort(keys.begin(), keys.end());
             out.push_back('{');
             bool first = true;
-            lua_pushnil(L);
-            while (lua_next(L, idx) != 0) {
-                if (lua_type(L, -2) == LUA_TSTRING) {
-                    if (!first) out.push_back(',');
-                    first = false;
-                    size_t klen = 0;
-                    const char* ks = lua_tolstring(L, -2, &klen);
-                    json_append_escaped(out, ks, klen);
-                    out.push_back(':');
-                    bool ok = lua_to_json(L, -1, out, depth + 1, err);
-                    if (!ok) {
-                        lua_pop(L, 2);
-                        return false;
-                    }
-                }
+            for (const auto& key : keys) {
+                if (!first) out.push_back(',');
+                first = false;
+                json_append_escaped(out, key.data(), key.size());
+                out.push_back(':');
+                lua_pushlstring(L, key.data(), key.size());
+                lua_rawget(L, idx);
+                const bool ok = lua_to_json(L, -1, out, depth + 1, err);
                 lua_pop(L, 1);
+                if (!ok) return false;
             }
             out.push_back('}');
             return true;
