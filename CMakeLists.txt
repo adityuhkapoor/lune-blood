@@ -22,6 +22,10 @@ if(LUNE_BLOOD_NATIVE_OPT)
     endif()
 endif()
 
+if(WIN32)
+    add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+endif()
+
 # Disable Luau CLI/tests to build only the VM, Compiler, and CodeGen libraries
 set(LUAU_BUILD_CLI OFF CACHE BOOL "" FORCE)
 set(LUAU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -53,7 +57,11 @@ target_link_libraries(luau_bridge_core PRIVATE
     Luau.Common
 )
 
-set(BUNDLE_OUT "${CMAKE_CURRENT_BINARY_DIR}/lib/libluau_bridge.a")
+if(MSVC)
+    set(BUNDLE_OUT "${CMAKE_CURRENT_BINARY_DIR}/lib/luau_bridge.lib")
+else()
+    set(BUNDLE_OUT "${CMAKE_CURRENT_BINARY_DIR}/lib/libluau_bridge.a")
+endif()
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/lib")
 
 if(APPLE)
@@ -76,6 +84,28 @@ if(APPLE)
             Luau.Ast
             Luau.Common
         COMMENT "Bundling libluau_bridge.a (Luau VM + Compiler + CodeGen + bridge)"
+        VERBATIM
+    )
+elseif(MSVC)
+    add_custom_command(
+        OUTPUT "${BUNDLE_OUT}"
+        COMMAND lib.exe /NOLOGO "/OUT:${BUNDLE_OUT}"
+            $<TARGET_FILE:luau_bridge_core>
+            $<TARGET_FILE:Luau.CodeGen>
+            $<TARGET_FILE:Luau.VM>
+            $<TARGET_FILE:Luau.Compiler>
+            $<TARGET_FILE:Luau.Bytecode>
+            $<TARGET_FILE:Luau.Ast>
+            $<TARGET_FILE:Luau.Common>
+        DEPENDS
+            luau_bridge_core
+            Luau.CodeGen
+            Luau.VM
+            Luau.Compiler
+            Luau.Bytecode
+            Luau.Ast
+            Luau.Common
+        COMMENT "Bundling luau_bridge.lib (Luau VM + Compiler + CodeGen + bridge)"
         VERBATIM
     )
 else()

@@ -19,5 +19,8 @@ Package {
             libs: ["stdc++", "m"]
             ld_flags: ["-pthread"]
         }
+        windows: Link {
+            libs: ["ws2_32", "advapi32"]
+        }
     }
 }

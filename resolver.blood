@@ -6,6 +6,18 @@ namespace lune_blood
 // - Handles "@alias/..." via nearest .luaurc JSON config walking up ancestors
 // - Probes exact file, ".luau", ".lua", "/init.luau", "/init.lua"
 
+priv fn is_abs_path(p: str) -> bool {
+    if p.starts_with("/") || p.starts_with("\\") {
+        return true
+    }
+    let b: [u8] = p
+    if b.len() >= 3u64 && b[1] == 58u8 && (b[2] == 47u8 || b[2] == 92u8) { // e.g. C:\ or C:/
+        let c = b[0]
+        return (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+    }
+    false
+}
+
 priv fn is_regular_file(p: str) -> bool needs { std.sys.Fs } {
     try {
         let st = std.sys.Fs.stat(p)?
@@ -64,7 +76,7 @@ priv fn lookup_luaurc_alias(start_dir: str, alias: str) -> Option<str> needs { s
                 let target_val = aliases.get(alias)?
                 match target_val.as_str() {
                     .Some(target) => {
-                        if target.starts_with("/") {
+                        if is_abs_path(target) {
                             return .Some(std.path.normalize(target))
                         } else {
                             return .Some(std.path.normalize(std.path.join(dir, target)))
@@ -101,7 +113,7 @@ priv fn lookup_luaurc_alias(start_dir: str, alias: str) -> Option<str> needs { s
 // Resolve a script path passed to `lune run <path>`.
 pub fn resolve_entry_script(script_arg: str) -> str needs { std.sys.Fs } fails { std.NotFound } {
     let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
-    let base = if script_arg.starts_with("/") {
+    let base = if is_abs_path(script_arg) {
         script_arg
     } else {
         std.path.join(cwd, script_arg)
@@ -110,7 +122,7 @@ pub fn resolve_entry_script(script_arg: str) -> str needs { std.sys.Fs } fails {
         .Some(p) => p,
         .None => {
             // Also check .lune/<script_arg> and lune/<script_arg> (stock Lune convention)
-            if !script_arg.starts_with("/") && !script_arg.starts_with(".") {
+            if !is_abs_path(script_arg) && !script_arg.starts_with(".") {
                 let dot_lune = std.path.join(cwd, std.path.join(".lune", script_arg))
                 match probe_module_path(dot_lune) {
                     .Some(p) => { return p }
@@ -135,7 +147,7 @@ pub fn resolve_require(from_file: str, req_path: str) -> str
     let from_dir: str = if from_file.is_empty() || from_file.starts_with("=") {
         try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
     } else {
-        let abs_from = if from_file.starts_with("/") {
+        let abs_from = if is_abs_path(from_file) {
             from_file
         } else {
             let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => "." }
@@ -161,7 +173,11 @@ pub fn resolve_require(from_file: str, req_path: str) -> str
         rest_b.push_bytes(rb[6..rb.len()])
         let rest = try { rest_b.to_str()? } catch { std.Malformed { .. } => "" }
         // For init.luau, @self/x is sibling inside same dir; for foo.luau, sibling dir foo/x
-        let base_self: str = if from_file.ends_with("/init.luau") || from_file.ends_with("/init.lua") {
+        let base_self: str = if from_file.ends_with("/init.luau")
+            || from_file.ends_with("/init.lua")
+            || from_file.ends_with("\\init.luau")
+            || from_file.ends_with("\\init.lua")
+        {
             from_dir.clone()
         } else if from_file.ends_with(".luau") {
             let b: [u8] = from_file
@@ -221,7 +237,7 @@ pub fn resolve_require(from_file: str, req_path: str) -> str
     }
 
     // Relative or absolute path
-    let candidate = if req_path.starts_with("/") {
+    let candidate = if is_abs_path(req_path) {
         req_path
     } else {
         std.path.join(from_dir, req_path)
