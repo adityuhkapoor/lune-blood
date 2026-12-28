@@ -80,4 +80,299 @@ test "require scan tolerates multibyte characters inside keyword probes" {
     assert source_needs_upstream_reason("-- ready→ next\nrequire('./café')", false) == .None
     let src = "local tip = 'run 🟢 now'\nrequire('@lune/missing')"
     assert source_needs_upstream_reason(src, false) == .Some("builtin '@lune/missing' requires upstream lune")
+    assert source_needs_upstream_reason("local r = require('@lune/roblox')\nr.deserializePlace(buf)", true) == .None
+    assert source_needs_upstream_reason("local r = require('@lune/roblox')\nr.deserializeModel(buf)", true) == .None
+    assert source_needs_upstream_reason("r.serializePlace(dm)", true) == .Some("binary roblox place serialization requires upstream lune")
+}
+
+priv fn test_push_chunk(mut out: std.bytes.Bytes, tag: str, payload: [u8], compress_zstd: bool) {
+    out.push_str(tag)
+    if compress_zstd {
+        let comp = std.compress.zstd.compress(payload)
+        out.push_u32_le(comp.len().to_u32())
+        out.push_u32_le(payload.len().to_u32())
+        out.push_u32_le(0u32)
+        out.push_bytes(comp)
+    } else {
+        out.push_u32_le(0u32)
+        out.push_u32_le(payload.len().to_u32())
+        out.push_u32_le(0u32)
+        out.push_bytes(payload)
+    }
+}
+
+priv fn test_interleave_u32(mut out: std.bytes.Bytes, vals: [u32]) {
+    let n = vals.len()
+    let b: u64 = 0u64
+    while b < 4u64 {
+        let shift = (3u64 - b) * 8u64
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(((vals[i] >> shift.to_u32()) & 255u32).to_u8())
+            i = i + 1u64
+        }
+        b = b + 1u64
+    }
+}
+
+priv fn test_zigzag(v: i32) -> u32 {
+    ((v << 1i32) ^ (v >> 31i32)).to_u32()
+}
+
+priv fn test_rot_f32(v: f32) -> u32 {
+    let u = std.f32.to_bits(v)
+    (u << 1u32) | (u >> 31u32)
+}
+
+test "lz4 block decompression handles literals and overlapping matches" {
+    // Token 0x43: 4 literal bytes ("abcd"), offset=4, match_len=3+4=7 -> "abcdabcdabc"
+    let comp: [u8; 11] = [0x43u8, 97u8, 98u8, 99u8, 100u8, 4u8, 0u8, 0x30u8, 120u8, 121u8, 122u8]
+    let out = lz4_block_decompress(comp, 14u64)?
+    assert std.text.from_utf8_slice(out)? == "abcdabcdabcxyz"
+
+    // Overlapping RLE match: literal 'A' (1B), offset=1, match_len=5+4=9 -> 10 'A's
+    let rle: [u8; 4] = [0x15u8, 65u8, 1u8, 0u8]
+    let out2 = lz4_block_decompress(rle, 10u64)?
+    assert std.text.from_utf8_slice(out2)? == "AAAAAAAAAA"
+}
+
+test "rbxl binary parser handles zstd chunks inst prop prnt sstr attrs tags" {
+    let rbxl = std.bytes.Bytes.with_capacity(1024u64)
+    // 32-byte header
+    let magic: [u8; 14] = [
+        60u8, 114u8, 111u8, 98u8, 108u8, 111u8, 120u8, 33u8,
+        137u8, 255u8, 13u8, 10u8, 26u8, 10u8,
+    ]
+    rbxl.push_bytes(magic)
+    rbxl.push_u16_le(0u16)
+    rbxl.push_u32_le(2u32) // class_count
+    rbxl.push_u32_le(2u32) // inst_count
+    rbxl.push_u64_le(0u64) // reserved
+
+    // SSTR chunk (ZSTD compressed) with 1 shared string "shared-val"
+    let sstr = std.bytes.Bytes.with_capacity(64u64)
+    sstr.push_u32_le(0u32) // version
+    sstr.push_u32_le(1u32) // count
+    let zi: u64 = 0u64
+    while zi < 16u64 { sstr.push_byte(0u8); zi = zi + 1u64 } // md5
+    sstr.push_u32_le(10u32)
+    sstr.push_str("shared-val")
+    test_push_chunk(mut rbxl, "SSTR", sstr.view_of(), true)
+
+    // INST 0: Folder (referent 0)
+    let inst0 = std.bytes.Bytes.with_capacity(32u64)
+    inst0.push_u32_le(0u32)
+    inst0.push_u32_le(6u32)
+    inst0.push_str("Folder")
+    inst0.push_byte(0u8)
+    inst0.push_u32_le(1u32)
+    test_interleave_u32(mut inst0, [test_zigzag(0i32)])
+    test_push_chunk(mut rbxl, "INST", inst0.view_of(), false)
+
+    // INST 1: Part (referent 1)
+    let inst1 = std.bytes.Bytes.with_capacity(32u64)
+    inst1.push_u32_le(1u32)
+    inst1.push_u32_le(4u32)
+    inst1.push_str("Part")
+    inst1.push_byte(0u8)
+    inst1.push_u32_le(1u32)
+    test_interleave_u32(mut inst1, [test_zigzag(1i32)])
+    test_push_chunk(mut rbxl, "INST", inst1.view_of(), true)
+
+    // PROP Folder.Name = "Root"
+    let p_fn = std.bytes.Bytes.with_capacity(32u64)
+    p_fn.push_u32_le(0u32)
+    p_fn.push_u32_le(4u32)
+    p_fn.push_str("Name")
+    p_fn.push_byte(0x01u8)
+    p_fn.push_u32_le(4u32)
+    p_fn.push_str("Root")
+    test_push_chunk(mut rbxl, "PROP", p_fn.view_of(), false)
+
+    // PROP Part.Name = "Block"
+    let p_pn = std.bytes.Bytes.with_capacity(32u64)
+    p_pn.push_u32_le(1u32)
+    p_pn.push_u32_le(4u32)
+    p_pn.push_str("Name")
+    p_pn.push_byte(0x01u8)
+    p_pn.push_u32_le(5u32)
+    p_pn.push_str("Block")
+    test_push_chunk(mut rbxl, "PROP", p_pn.view_of(), false)
+
+    // PROP Part.Anchored (Bool = true)
+    let p_ab = std.bytes.Bytes.with_capacity(32u64)
+    p_ab.push_u32_le(1u32)
+    p_ab.push_u32_le(8u32)
+    p_ab.push_str("Anchored")
+    p_ab.push_byte(0x02u8)
+    p_ab.push_byte(1u8)
+    test_push_chunk(mut rbxl, "PROP", p_ab.view_of(), false)
+
+    // PROP Part.RootPriority (Int32 = 7)
+    let p_rp = std.bytes.Bytes.with_capacity(32u64)
+    p_rp.push_u32_le(1u32)
+    p_rp.push_u32_le(12u32)
+    p_rp.push_str("RootPriority")
+    p_rp.push_byte(0x03u8)
+    test_interleave_u32(mut p_rp, [test_zigzag(7i32)])
+    test_push_chunk(mut rbxl, "PROP", p_rp.view_of(), false)
+
+    // PROP Part.Transparency (Float32 = 0.5)
+    let p_tr = std.bytes.Bytes.with_capacity(32u64)
+    p_tr.push_u32_le(1u32)
+    p_tr.push_u32_le(12u32)
+    p_tr.push_str("Transparency")
+    p_tr.push_byte(0x04u8)
+    test_interleave_u32(mut p_tr, [test_rot_f32(0.5f32)])
+    test_push_chunk(mut rbxl, "PROP", p_tr.view_of(), false)
+
+    // PROP Part.Size (Vector3 = 2, 4, 6)
+    let p_sz = std.bytes.Bytes.with_capacity(32u64)
+    p_sz.push_u32_le(1u32)
+    p_sz.push_u32_le(4u32)
+    p_sz.push_str("Size")
+    p_sz.push_byte(0x0Eu8)
+    test_interleave_u32(mut p_sz, [test_rot_f32(2.0f32)])
+    test_interleave_u32(mut p_sz, [test_rot_f32(4.0f32)])
+    test_interleave_u32(mut p_sz, [test_rot_f32(6.0f32)])
+    test_push_chunk(mut rbxl, "PROP", p_sz.view_of(), false)
+
+    // PROP Part.CFrame (orient 0x02 identity, pos 1, 2, 3)
+    let p_cf = std.bytes.Bytes.with_capacity(32u64)
+    p_cf.push_u32_le(1u32)
+    p_cf.push_u32_le(6u32)
+    p_cf.push_str("CFrame")
+    p_cf.push_byte(0x10u8)
+    p_cf.push_byte(0x02u8)
+    test_interleave_u32(mut p_cf, [test_rot_f32(1.0f32)])
+    test_interleave_u32(mut p_cf, [test_rot_f32(2.0f32)])
+    test_interleave_u32(mut p_cf, [test_rot_f32(3.0f32)])
+    test_push_chunk(mut rbxl, "PROP", p_cf.view_of(), false)
+
+    // PROP Part.Color3uint8 (255, 128, 0) -> mapped to "Color"
+    let p_col = std.bytes.Bytes.with_capacity(32u64)
+    p_col.push_u32_le(1u32)
+    p_col.push_u32_le(11u32)
+    p_col.push_str("Color3uint8")
+    p_col.push_byte(0x1Au8)
+    p_col.push_byte(255u8)
+    p_col.push_byte(128u8)
+    p_col.push_byte(0u8)
+    test_push_chunk(mut rbxl, "PROP", p_col.view_of(), false)
+
+    // PROP Part.RefTest (Ref -> Folder referent 0)
+    let p_ref = std.bytes.Bytes.with_capacity(32u64)
+    p_ref.push_u32_le(1u32)
+    p_ref.push_u32_le(7u32)
+    p_ref.push_str("RefTest")
+    p_ref.push_byte(0x13u8)
+    test_interleave_u32(mut p_ref, [test_zigzag(0i32)])
+    test_push_chunk(mut rbxl, "PROP", p_ref.view_of(), false)
+
+    // PROP Part.SharedNote (SharedString -> index 0)
+    let p_ss = std.bytes.Bytes.with_capacity(32u64)
+    p_ss.push_u32_le(1u32)
+    p_ss.push_u32_le(10u32)
+    p_ss.push_str("SharedNote")
+    p_ss.push_byte(0x1Cu8)
+    test_interleave_u32(mut p_ss, [0u32])
+    test_push_chunk(mut rbxl, "PROP", p_ss.view_of(), false)
+
+    // PROP Part.Tags = "alpha\0beta"
+    let p_tg = std.bytes.Bytes.with_capacity(32u64)
+    p_tg.push_u32_le(1u32)
+    p_tg.push_u32_le(4u32)
+    p_tg.push_str("Tags")
+    p_tg.push_byte(0x01u8)
+    p_tg.push_u32_le(10u32)
+    p_tg.push_str("alpha")
+    p_tg.push_byte(0u8)
+    p_tg.push_str("beta")
+    test_push_chunk(mut rbxl, "PROP", p_tg.view_of(), false)
+
+    // PROP Part.AttributesSerialize: { "flag": true }
+    let ablob = std.bytes.Bytes.with_capacity(32u64)
+    ablob.push_u32_le(1u32)
+    ablob.push_u32_le(4u32)
+    ablob.push_str("flag")
+    ablob.push_byte(0x03u8)
+    ablob.push_byte(1u8)
+    let p_at = std.bytes.Bytes.with_capacity(64u64)
+    p_at.push_u32_le(1u32)
+    p_at.push_u32_le(19u32)
+    p_at.push_str("AttributesSerialize")
+    p_at.push_byte(0x01u8)
+    p_at.push_u32_le(ablob.len().to_u32())
+    p_at.push_bytes(ablob.view_of())
+    test_push_chunk(mut rbxl, "PROP", p_at.view_of(), false)
+
+    // PRNT: child 0 -> -1, child 1 -> 0 (deltas: children [0, +1], parents [-1, +1])
+    let prnt = std.bytes.Bytes.with_capacity(32u64)
+    prnt.push_byte(0u8) // version
+    prnt.push_u32_le(2u32)
+    test_interleave_u32(mut prnt, [test_zigzag(0i32), test_zigzag(1i32)])
+    test_interleave_u32(mut prnt, [test_zigzag(-1i32), test_zigzag(1i32)])
+    test_push_chunk(mut rbxl, "PRNT", prnt.view_of(), false)
+
+    // END\0
+    rbxl.push_str("END")
+    rbxl.push_byte(0u8)
+    rbxl.push_u32_le(0u32)
+    rbxl.push_u32_le(0u32)
+    rbxl.push_u32_le(0u32)
+
+    let wire = rbxl_deserialize_binary(rbxl.view_of())?
+    assert wire.len() >= 28u64
+    assert wire[0] == 82u8 && wire[1] == 66u8 && wire[2] == 88u8 && wire[3] == 66u8 // "RBXB"
+    // inst_count == 2
+    assert wire[12] == 2u8
+    // prop_count == 8 (Anchored, RootPriority, Transparency, Size, CFrame, Color, RefTest, SharedNote)
+    assert wire[16] == 8u8
+    // attr_count == 1 (flag)
+    assert wire[20] == 1u8
+    // tag_count == 2 (alpha, beta)
+    assert wire[24] == 2u8
+}
+
+test "fallback ledger write read aggregate rotate clear" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("lb_ledger_test")?
+        let dir = tmp.path().clone()
+        let path = std.path.join(dir, "fallbacks.jsonl")
+
+        let e1 = fallback_format_entry(1700000001i64, "prescan", "process.create requires upstream lune", "/some/dir/alpha.luau", 120u64)
+        let e2 = fallback_format_entry(1700000002i64, "prescan", "process.create requires upstream lune", "/other/beta.luau", 140u64)
+        let e3 = fallback_format_entry(1700000003i64, "blocked", "net.serve", "/some/dir/gamma.luau", 300u64)
+        assert !e1.contains("/some/dir/")
+        assert e1.contains("\"script\":\"alpha.luau\"")
+
+        fallback_append_line_at(path, e1, 1024u64)
+        fallback_append_line_at(path, e2, 1024u64)
+        fallback_append_line_at(path, e3, 1024u64)
+
+        let check_err: Option<str> = try {
+            let raw = std.sys.Fs.read_text(path)?
+            let rep = fallback_parse_report(path, raw)
+            assert rep.total == 3u64
+            assert rep.groups.len() == 2u64
+            assert rep.groups[0].count == 2u64
+            assert rep.groups[0].mode == "prescan"
+            assert rep.groups[0].scripts.len() == 2u64
+            let js = fallback_report_json(rep)
+            assert js.contains("\"total\":3")
+
+            // Force rotation with tiny max_bytes
+            fallback_append_line_at(path, e1, 10u64)
+            assert std.sys.Fs.exists("${path}.1")?
+
+            assert fallback_clear_at(path)
+            assert !std.sys.Fs.exists(path)?
+            assert !std.sys.Fs.exists("${path}.1")?
+            .None
+        } catch {
+            _ => .Some("fallback ledger test failed"),
+        }
+        tmp.close()?
+        assert check_err == .None
+    }
 }

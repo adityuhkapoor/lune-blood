@@ -143,20 +143,72 @@ if [ "$COUNT3" != "3" ]; then
 fi
 echo "PASS Test 3: transitive require() pre-scanner routed net.serve up front before line 1 (delta=+1)"
 
-# --- Test 4: @lune/roblox pre-routed before line 1 (no silent nil property reads) ---
+# --- Test 4: @lune/roblox runs natively with default BasePart properties (no upstream) ---
 cat > "$TMP_DIR/t4_roblox.luau" <<EOF
 local net = require("@lune/net")
 local roblox = require("@lune/roblox")
 net.request({ url = "http://127.0.0.1:$PORT/count", method = "POST", body = "rbx" })
 local mp = roblox.Instance.new("MeshPart")
 assert(mp.Color ~= nil)
+assert(mp.Material ~= nil)
+assert(mp.CFrame ~= nil)
+assert(mp.Position ~= nil)
+mp.CFrame = roblox.CFrame.new(3, 4, 5)
+assert(mp.Position.X == 3 and mp.Position.Y == 4 and mp.Position.Z == 5)
+mp.Position = roblox.Vector3.new(7, 8, 9)
+assert(mp.CFrame.X == 7 and mp.CFrame.Y == 8 and mp.CFrame.Z == 9)
 EOF
 
-LUNE_BLOOD_REAL_BIN="$FAKE_UPSTREAM" "$BIN" run "$TMP_DIR/t4_roblox.luau"
+: > "$UPSTREAM_LOG"
+LEDGER_FILE="$TMP_DIR/fallbacks.jsonl"
+LUNE_BLOOD_FALLBACK_LOG="$LEDGER_FILE" LUNE_BLOOD_REAL_BIN="$FAKE_UPSTREAM" "$BIN" run "$TMP_DIR/t4_roblox.luau"
 COUNT4="$(tr -d ' \n' < "$COUNT_FILE")"
 if [ "$COUNT4" != "4" ]; then
     echo "FAIL Test 4: expected cumulative POST count=4 (+1 only), got $COUNT4" >&2
     exit 1
 fi
-echo "PASS Test 4: @lune/roblox pre-routed before line 1 (delta=+1)"
+if [ -s "$UPSTREAM_LOG" ]; then
+    echo "FAIL Test 4: @lune/roblox must run natively without invoking upstream" >&2
+    exit 1
+fi
+echo "PASS Test 4: @lune/roblox MeshPart.Color runs natively without upstream (delta=+1)"
+
+# --- Test 5: Fallback ledger records entries and fallback-stats --json aggregates ---
+rm -f "$LEDGER_FILE" "$LEDGER_FILE.1"
+LUNE_BLOOD_FALLBACK_LOG="$LEDGER_FILE" LUNE_BLOOD_REAL_BIN="$FAKE_UPSTREAM" "$BIN" run "$TMP_DIR/t2_static.luau"
+LUNE_BLOOD_FALLBACK_LOG="$LEDGER_FILE" LUNE_BLOOD_REAL_BIN="$FAKE_UPSTREAM" "$BIN" run "$TMP_DIR/t3_require.luau"
+set +e
+LUNE_BLOOD_FALLBACK_LOG="$LEDGER_FILE" LUNE_BLOOD_REAL_BIN="$FAKE_UPSTREAM" "$BIN" run "$TMP_DIR/t1_dynamic.luau" >/dev/null 2>&1
+set -e
+if [ ! -s "$LEDGER_FILE" ]; then
+    echo "FAIL Test 5: fallback ledger was not created at $LEDGER_FILE" >&2
+    exit 1
+fi
+STATS_JSON="$(LUNE_BLOOD_FALLBACK_LOG="$LEDGER_FILE" "$BIN" fallback-stats --json)"
+if ! printf '%s' "$STATS_JSON" | grep -q '"total":3'; then
+    echo "FAIL Test 5: expected total:3 in fallback-stats JSON, got: $STATS_JSON" >&2
+    exit 1
+fi
+if ! printf '%s' "$STATS_JSON" | grep -q '"mode":"prescan"'; then
+    echo "FAIL Test 5: expected prescan mode in fallback-stats JSON, got: $STATS_JSON" >&2
+    exit 1
+fi
+if ! printf '%s' "$STATS_JSON" | grep -q '"mode":"blocked"'; then
+    echo "FAIL Test 5: expected blocked mode in fallback-stats JSON, got: $STATS_JSON" >&2
+    exit 1
+fi
+if printf '%s' "$STATS_JSON" | grep -q "$TMP_DIR"; then
+    # log_path contains TMP_DIR; verify script examples do NOT contain full paths
+    SCRIPTS_PART="$(printf '%s' "$STATS_JSON" | sed 's/"log_path":"[^"]*"//')"
+    if printf '%s' "$SCRIPTS_PART" | grep -q "$TMP_DIR"; then
+        echo "FAIL Test 5: full path leaked in ledger script field: $SCRIPTS_PART" >&2
+        exit 1
+    fi
+fi
+LUNE_BLOOD_FALLBACK_LOG="$LEDGER_FILE" "$BIN" gaps --clear >/dev/null
+if [ -e "$LEDGER_FILE" ]; then
+    echo "FAIL Test 5: gaps --clear did not remove ledger file" >&2
+    exit 1
+fi
+echo "PASS Test 5: fallback ledger + fallback-stats --json + gaps --clear verified"
 echo "ALL_NO_DOUBLE_SIDE_EFFECT_TESTS=PASS"

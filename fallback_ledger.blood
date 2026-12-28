@@ -1,0 +1,443 @@
+namespace lune_blood
+
+// Deterministic JSONL fallback ledger + aggregation CLI (`fallback-stats` / `gaps`).
+// Records every upstream delegation (`prescan`, `runtime`, `subcommand`, `passthrough`)
+// and every refused mid-script fallback (`blocked`) before execv/exit so compatibility
+// gaps can be ranked objectively without guessing.
+
+const FALLBACK_LEDGER_MAX_BYTES: u64 = 1_048_576u64 // ~1 MiB rotation threshold
+const FALLBACK_MAX_SCRIPT_LEN: u64 = 128u64
+
+pub fn fallback_ledger_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("LUNE_BLOOD_FALLBACK_LOG") {
+        .Some(v) => {
+            if v == "0" || v == "off" || v == "OFF" || v == "false" || v == "FALSE" {
+                return .None
+            }
+            if !v.is_empty() {
+                return .Some(v)
+            }
+        }
+        .None => {}
+    }
+    match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(xdg) => {
+            if !xdg.is_empty() {
+                return .Some(std.path.join(xdg, "lune-blood/fallbacks.jsonl"))
+            }
+        }
+        .None => {}
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => {
+            if !home.is_empty() {
+                return .Some(std.path.join(home, ".cache/lune-blood/fallbacks.jsonl"))
+            }
+        }
+        .None => {}
+    }
+    .Some("/tmp/lune-blood-cache/fallbacks.jsonl")
+}
+
+pub fn fallback_warn_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("LUNE_BLOOD_FALLBACK_WARN") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}
+
+// Sanitize script/command label so full user home paths are never logged.
+pub fn fallback_sanitize_script(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return "<unknown>"
+    }
+    // Extract basename whenever a path separator is present.
+    let base = trimmed.clone()
+    let n = trimmed.len()
+    let last_sep: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        let ch = trimmed.byte(i)
+        if ch == 47u8 || ch == 92u8 { // '/' or '\'
+            last_sep = .Some(i)
+        }
+        i = i + 1u64
+    }
+    match last_sep {
+        .Some(sep) => {
+            if sep + 1u64 < n {
+                base = trimmed[(sep + 1u64)..n].clone()
+            } else {
+                base = "/"
+            }
+        }
+        .None => {}
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len())
+    let b: [u8] = base
+    let j: u64 = 0u64
+    while j < b.len() && j < FALLBACK_MAX_SCRIPT_LEN {
+        let c = b[j]
+        if c < 32u8 || c == 127u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(c)
+        }
+        j = j + 1u64
+    }
+    if out.is_empty() {
+        return "<unknown>"
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<unknown>" }
+}
+
+priv fn fb_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8) // '"'
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 8u8 {
+            out.push_str("\\b")
+        } else if c == 12u8 {
+            out.push_str("\\f")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else if c < 32u8 {
+            let hex = "0123456789abcdef"
+            out.push_str("\\u00")
+            out.push_byte(hex.byte((c >> 4u8).to_u64()))
+            out.push_byte(hex.byte((c & 15u8).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1u64
+    }
+    out.push_byte(34u8) // '"'
+}
+
+pub fn fallback_format_entry(
+    ts_sec: i64,
+    mode: str,
+    reason: str,
+    script: str,
+    elapsed_us: u64
+) -> str {
+    let safe_script = fallback_sanitize_script(script)
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"ts\":")
+    out.push_i64(ts_sec)
+    out.push_str(",\"tool\":\"lune-blood\",\"mode\":")
+    fb_push_json_str(mut out, mode)
+    out.push_str(",\"reason\":")
+    fb_push_json_str(mut out, reason)
+    out.push_str(",\"script\":")
+    fb_push_json_str(mut out, safe_script)
+    out.push_str(",\"elapsed_us\":")
+    out.push_u64(elapsed_us)
+    out.push_str("}\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}\n" }
+}
+
+priv fn rotate_if_needed(path: str, max_bytes: u64) needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.len >= max_bytes {
+            let rotated = "${path}.1"
+            let _ = try { std.sys.Fs.remove(rotated)? } catch { std.sys.IoError { .. } => {} }
+            std.sys.Fs.rename(path, rotated)?
+        }
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+pub fn fallback_append_line_at(path: str, line: str, max_bytes: u64) needs { std.sys.Fs } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent_in(std.path.host_flavor(), path)?)
+    } catch {
+        std.NotFound => .None,
+    }
+    match parent_opt {
+        .Some(dir) => {
+            if !dir.is_empty() {
+                try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+            }
+        }
+        .None => {}
+    }
+    rotate_if_needed(path, max_bytes)
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        let _ = try {
+            std.sys.Fs.write_all(fd, line)?
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+        try {
+            std.sys.Fs.close(move fd)?
+        } catch {
+            std.sys.IoError { .. } => {}
+        }
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+pub fn fallback_record(mode: str, reason: str, script: str, elapsed_us: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    match fallback_ledger_path() {
+        .Some(path) => {
+            let ts = std.sys.Clock.wall()
+            let ts_sec = ts.ns / 1_000_000_000i64
+            let line = fallback_format_entry(ts_sec, mode, reason, script, elapsed_us)
+            fallback_append_line_at(path, line, FALLBACK_LEDGER_MAX_BYTES)
+        }
+        .None => {}
+    }
+    if fallback_warn_enabled() {
+        std.sys.Stdio.eprintln("[lune-blood] fallback mode=${mode} reason=${reason}")
+    }
+}
+
+pub struct FallbackGroup {
+    reason: str
+    mode: str
+    count: u64
+    scripts: Vec<str>
+}
+
+pub struct FallbackReport {
+    log_path: str
+    total: u64
+    groups: Vec<FallbackGroup>
+}
+
+priv fn cmp_str_order(a: str, b: str) -> std.Ordering {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_len = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0u64
+    while i < min_len {
+        if ab[i] < bb[i] { return std.Ordering.Less }
+        if ab[i] > bb[i] { return std.Ordering.Greater }
+        i = i + 1u64
+    }
+    if ab.len() < bb.len() { return std.Ordering.Less }
+    if ab.len() > bb.len() { return std.Ordering.Greater }
+    std.Ordering.Equal
+}
+
+pub fn fallback_parse_report(path: str, contents: str) -> FallbackReport {
+    let groups = Vec.new<FallbackGroup>()
+    let key_to_idx = Map.new<str, u64>()
+    let total: u64 = 0u64
+
+    let lines = contents.lines()
+    for raw in lines {
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let obj_opt: Option<std.json.Value> = try {
+            .Some(std.json.Value.parse(line)?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        match obj_opt {
+            .Some(obj) => {
+                let reason = try { obj.get("reason")?.as_str() ?? "unknown" } catch { std.NotFound => "unknown" }
+                let mode = try { obj.get("mode")?.as_str() ?? "unknown" } catch { std.NotFound => "unknown" }
+                let script = try { obj.get("script")?.as_str() ?? "" } catch { std.NotFound => "" }
+                total = total + 1u64
+                let gkey = "${reason}\0${mode}"
+                match key_to_idx.lookup(gkey) {
+                    .Some(idx) => {
+                        groups[idx].count = groups[idx].count + 1u64
+                        if !script.is_empty() && groups[idx].scripts.len() < 3u64 && !groups[idx].scripts.contains(script) {
+                            groups[idx].scripts.push(script)
+                        }
+                    }
+                    .None => {
+                        let ex = Vec.new<str>()
+                        if !script.is_empty() {
+                            ex.push(script)
+                        }
+                        let idx = groups.len()
+                        groups.push(FallbackGroup {
+                            reason: reason,
+                            mode: mode,
+                            count: 1u64,
+                            scripts: move ex,
+                        })
+                        key_to_idx.insert(gkey, idx)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // Sort descending by count, then deterministically by (reason, mode).
+    // Simple insertion sort keeps code tiny and allocation-free.
+    let i: u64 = 1u64
+    while i < groups.len() {
+        let j = i
+        while j > 0u64 {
+            let prev = j - 1u64
+            let swap = false
+            if groups[j].count > groups[prev].count {
+                swap = true
+            } else if groups[j].count == groups[prev].count {
+                let rc = cmp_str_order(groups[j].reason, groups[prev].reason)
+                if rc == std.Ordering.Less {
+                    swap = true
+                } else if rc == std.Ordering.Equal {
+                    if cmp_str_order(groups[j].mode, groups[prev].mode) == std.Ordering.Less {
+                        swap = true
+                    }
+                }
+            }
+            if !swap { break }
+            let tmp = groups[prev].clone()
+            groups[prev] = groups[j].clone()
+            groups[j] = move tmp
+            j = j - 1u64
+        }
+        i = i + 1u64
+    }
+
+    FallbackReport {
+        log_path: path.clone(),
+        total: total,
+        groups: move groups,
+    }
+}
+
+pub fn fallback_report_json(rep: FallbackReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"log_path\":")
+    fb_push_json_str(mut out, rep.log_path)
+    out.push_str(",\"total\":")
+    out.push_u64(rep.total)
+    out.push_str(",\"groups\":[")
+    let i: u64 = 0u64
+    while i < rep.groups.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"reason\":")
+        fb_push_json_str(mut out, rep.groups[i].reason)
+        out.push_str(",\"mode\":")
+        fb_push_json_str(mut out, rep.groups[i].mode)
+        out.push_str(",\"count\":")
+        out.push_u64(rep.groups[i].count)
+        out.push_str(",\"scripts\":[")
+        let j: u64 = 0u64
+        while j < rep.groups[i].scripts.len() {
+            if j > 0u64 { out.push_byte(44u8) }
+            fb_push_json_str(mut out, rep.groups[i].scripts[j])
+            j = j + 1u64
+        }
+        out.push_str("]}")
+        i = i + 1u64
+    }
+    out.push_str("]}\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"log_path\":\"\",\"total\":0,\"groups\":[]}\n" }
+}
+
+pub fn fallback_report_text(rep: FallbackReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("fallback ledger: ${rep.log_path}\n")
+    out.push_str("total fallbacks: ${rep.total}\n")
+    if rep.groups.is_empty() {
+        out.push_str("no fallback entries recorded.\n")
+    } else {
+        for g in rep.groups {
+            out.push_str("  ${g.count}  [${g.mode}] ${g.reason}")
+            if !g.scripts.is_empty() {
+                out.push_str(" (examples: ")
+                let j: u64 = 0u64
+                while j < g.scripts.len() {
+                    if j > 0u64 { out.push_str(", ") }
+                    out.push_str(g.scripts[j])
+                    j = j + 1u64
+                }
+                out.push_str(")")
+            }
+            out.push_byte(10u8)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn fallback_clear_at(path: str) -> bool needs { std.sys.Fs } {
+    let removed = false
+    try {
+        if std.sys.Fs.exists(path)? {
+            std.sys.Fs.remove(path)?
+            removed = true
+        }
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+    let rotated = "${path}.1"
+    try {
+        if std.sys.Fs.exists(rotated)? {
+            std.sys.Fs.remove(rotated)?
+            removed = true
+        }
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+    removed
+}
+
+pub fn cmd_fallback_stats(args: [str]) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let as_json = false
+    let do_clear = false
+    for a in args {
+        if a == "--json" {
+            as_json = true
+        } else if a == "--clear" {
+            do_clear = true
+        }
+    }
+    let path_opt = fallback_ledger_path()
+    match path_opt {
+        .None => {
+            if do_clear {
+                std.sys.Stdio.write_out("Fallback ledger is disabled (LUNE_BLOOD_FALLBACK_LOG=0).\n")?
+            } else if as_json {
+                std.sys.Stdio.write_out("{\"log_path\":\"\",\"total\":0,\"groups\":[]}\n")?
+            } else {
+                std.sys.Stdio.write_out("fallback ledger: disabled (LUNE_BLOOD_FALLBACK_LOG=0)\ntotal fallbacks: 0\n")?
+            }
+        }
+        .Some(path) => {
+            if do_clear {
+                let _ = fallback_clear_at(path)
+                std.sys.Stdio.write_out("Cleared fallback ledger: ${path}\n")?
+                return
+            }
+            let contents = try {
+                std.sys.Fs.read_text(path)?
+            } catch {
+                std.sys.IoError { .. } => ""
+                std.Malformed { .. } => ""
+            }
+            let rep = fallback_parse_report(path, contents)
+            if as_json {
+                std.sys.Stdio.write_out(fallback_report_json(rep))?
+            } else {
+                std.sys.Stdio.write_out(fallback_report_text(rep))?
+            }
+        }
+    }
+}

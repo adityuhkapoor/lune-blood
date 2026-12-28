@@ -26,4 +26,5 @@ extern service LuauBridge {
     fn mark_side_effect() = "lb_mark_side_effect"
     fn had_side_effect() -> i32 = "lb_had_side_effect"
     fn flush_stdio() = "lb_flush_stdio"
+    fn last_fallback_reason(mut dst: [u8]) -> u64 = "lb_last_fallback_reason"
 }
