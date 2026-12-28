@@ -84,16 +84,28 @@ priv fn exec_input(cmd: std.sys.Command, input: [u8]) -> std.sys.BytesOutput
     std.sys.BytesOutput { status, stdout: stdout.into_vec(), stderr: stderr.into_vec() }
 }
 
-// Only the command metadata is JSON. Binary input and output never pass
-// through text conversion, even if a stream contains NUL or invalid UTF-8.
-pub fn proc_exec(req_json: str, has_input: bool, input: [u8]) -> Vec<u8>
-    needs { std.sys.Process, std.sys.Env }
-    fails { std.json.Bad, std.sys.IoError, std.NotFound }
+// Normalize stdio option strings: 0 = pipe/default, 1 = inherit/forward, 2 = none/null.
+priv fn parse_stdio_mode(v: std.json.Value) -> u8 {
+    match v.as_str() {
+        .Some(s) => {
+            if s == "inherit" || s == "forward" { 1u8 }
+            else if s == "none" || s == "null" { 2u8 }
+            else { 0u8 }
+        }
+        .None => 0u8,
+    }
+}
+
+priv fn build_command_from_json(root: std.json.Value) -> std.sys.Command
+    needs { std.sys.Env }
+    fails { std.NotFound }
 {
-    let root = std.json.Value.parse(req_json)?
-    let program = root.get("program")?.as_str() ?? ""
+    let program = try { root.get("program")?.as_str() ?? "" } catch { std.NotFound => "" }
+    if program.is_empty() {
+        fail std.NotFound {}
+    }
     let args = Vec.new<str>()
-    let list = root.get("args") ?? std.json.Value.Null
+    let list = try { root.get("args")? } catch { std.NotFound => std.json.Value.Null }
     if list is .List { items } {
         let i = 0u64
         while i < items.len() {
@@ -101,8 +113,8 @@ pub fn proc_exec(req_json: str, has_input: bool, input: [u8]) -> Vec<u8>
             i = i + 1u64
         }
     }
-    let shell_str = (root.get("shell") ?? std.json.Value.Null).as_str() ?? ""
-    let cwd_str = (root.get("cwd") ?? std.json.Value.Null).as_str() ?? ""
+    let shell_str = (try { root.get("shell")? } catch { std.NotFound => std.json.Value.Null }).as_str() ?? ""
+    let cwd_str = (try { root.get("cwd")? } catch { std.NotFound => std.json.Value.Null }).as_str() ?? ""
 
     let cmd = if !shell_str.is_empty() {
         let shell_bin = if shell_str == "true" {
@@ -138,7 +150,7 @@ pub fn proc_exec(req_json: str, has_input: bool, input: [u8]) -> Vec<u8>
     }
 
     // Optional env overrides merged with current environment
-    let env_obj = root.get("env") ?? std.json.Value.Null
+    let env_obj = try { root.get("env")? } catch { std.NotFound => std.json.Value.Null }
     if env_obj is .Object { keys, values } {
         let merged = Map.new<str, str>()
         let cur = std.sys.Env.vars()
@@ -160,6 +172,75 @@ pub fn proc_exec(req_json: str, has_input: bool, input: [u8]) -> Vec<u8>
         })
         cmd.env = .Some(move env_vec)
     }
+    cmd
+}
+
+// Prepare a packed spawn specification for process.create:
+// [argc:u32, (len:u32, arg)..., cwd_len:u32, cwd, has_env:u8, envc:u32, (len:u32, env)..., stdin:u8, stdout:u8, stderr:u8]
+pub fn proc_prepare_spawn_spec(req_json: str) -> Vec<u8>
+    needs { std.sys.Env }
+    fails { std.json.Bad, std.NotFound }
+{
+    let root = std.json.Value.parse(req_json)?
+    let cmd = build_command_from_json(root)?
+
+    let stdin_mode: u8 = 0u8
+    let stdout_mode: u8 = 0u8
+    let stderr_mode: u8 = 0u8
+    let stdio_val = try { root.get("stdio")? } catch { std.NotFound => std.json.Value.Null }
+    if stdio_val is .Str { .. } {
+        let m = parse_stdio_mode(stdio_val)
+        stdin_mode = m
+        stdout_mode = m
+        stderr_mode = m
+    } else if stdio_val is .Object { .. } {
+        let sm_in = try { stdio_val.get("stdin")? } catch { std.NotFound => std.json.Value.Null }
+        let sm_out = try { stdio_val.get("stdout")? } catch { std.NotFound => std.json.Value.Null }
+        let sm_err = try { stdio_val.get("stderr")? } catch { std.NotFound => std.json.Value.Null }
+        stdin_mode = parse_stdio_mode(sm_in)
+        stdout_mode = parse_stdio_mode(sm_out)
+        stderr_mode = parse_stdio_mode(sm_err)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let total_argc = 1u32 + cmd.args.len().to_u32()
+    out.push_u32_le(total_argc)
+    out.push_u32_le(cmd.program.len().to_u32())
+    out.push_str(cmd.program)
+    for a in cmd.args {
+        out.push_u32_le(a.len().to_u32())
+        out.push_str(a)
+    }
+    out.push_u32_le(cmd.cwd.len().to_u32())
+    out.push_str(cmd.cwd)
+    match cmd.env {
+        .Some(envs) => {
+            out.push_byte(1u8)
+            out.push_u32_le(envs.len().to_u32())
+            for e in envs {
+                out.push_u32_le(e.len().to_u32())
+                out.push_str(e)
+            }
+        }
+        .None => {
+            out.push_byte(0u8)
+            out.push_u32_le(0u32)
+        }
+    }
+    out.push_byte(stdin_mode)
+    out.push_byte(stdout_mode)
+    out.push_byte(stderr_mode)
+    out.into_vec()
+}
+
+// Only the command metadata is JSON. Binary input and output never pass
+// through text conversion, even if a stream contains NUL or invalid UTF-8.
+pub fn proc_exec(req_json: str, has_input: bool, input: [u8]) -> Vec<u8>
+    needs { std.sys.Process, std.sys.Env }
+    fails { std.json.Bad, std.sys.IoError, std.NotFound }
+{
+    let root = std.json.Value.parse(req_json)?
+    let cmd = build_command_from_json(root)?
 
     let output = if has_input {
         exec_input(cmd, input)?

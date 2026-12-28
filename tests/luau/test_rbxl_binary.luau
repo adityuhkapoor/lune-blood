@@ -177,6 +177,75 @@ check(#roots == 1 and roots[1].Name == "ReplicatedStorage", "deserializeModel re
 check(#roots[1]:GetDescendants() == 2, "deserializeModel descendants count")
 check(roots[1]:FindFirstChild("Config", true).Source == srcCode, "deserializeModel ModuleScript.Source")
 
+-- 5. Native binary serializePlace & serializeModel roundtrip
+local serDm = roblox.Instance.new("DataModel")
+local serRs = serDm:GetService("ReplicatedStorage")
+local serFolder = roblox.Instance.new("Folder", serRs)
+serFolder.Name = "Assets"
+local serMod = roblox.Instance.new("ModuleScript", serFolder)
+serMod.Name = "Data"
+serMod.Source = "return { ok = true, items = {1, 2, 3} }"
+local serModel = roblox.Instance.new("Model", serFolder)
+serModel.Name = "HeroRig"
+local serPart = roblox.Instance.new("Part", serModel)
+serPart.Name = "RootPart"
+serPart.Size = roblox.Vector3.new(4, 5, 6)
+serPart.CFrame = roblox.CFrame.new(12, 34, 56) * roblox.CFrame.Angles(0, math.pi / 4, 0)
+serPart.Color = roblox.Color3.fromRGB(10, 120, 240)
+serPart.Anchored = true
+serPart.Transparency = 0.25
+serPart.RootPriority = 3
+serPart:AddTag("rig")
+serPart:AddTag("primary")
+serPart:SetAttribute("label", "unit")
+serPart:SetAttribute("score", 99.5)
+serPart:SetAttribute("enabled", true)
+serPart:SetAttribute("offset", roblox.Vector3.new(7, 8, 9))
+serPart:SetAttribute("tint", roblox.Color3.fromRGB(255, 128, 0))
+serPart:SetAttribute("range", roblox.NumberRange.new(1, 10))
+serPart:SetAttribute("pad", roblox.UDim2.new(0.5, 12, 1, -4))
+serModel.PrimaryPart = serPart
+local serObjVal = roblox.Instance.new("ObjectValue", serFolder)
+serObjVal.Name = "TargetRef"
+serObjVal.Value = serPart
+
+local binPlace = roblox.serializePlace(serDm)
+check(string.sub(binPlace, 1, 8) == "<roblox!", "serializePlace emits binary header")
+local rtPlace = roblox.deserializePlace(binPlace)
+local rtRs = rtPlace:GetService("ReplicatedStorage")
+local rtMod = rtRs:FindFirstChild("Data", true)
+local rtModel = rtRs:FindFirstChild("HeroRig", true)
+local rtPart = rtRs:FindFirstChild("RootPart", true)
+local rtObj = rtRs:FindFirstChild("TargetRef", true)
+check(rtMod ~= nil and rtMod.Source == serMod.Source, "roundtrip ModuleScript.Source")
+check(rtPart ~= nil and rtPart.Size.X == 4 and rtPart.Size.Y == 5 and rtPart.Size.Z == 6, "roundtrip Vector3 Size")
+check(rtPart.CFrame.X == 12 and rtPart.CFrame.Y == 34 and rtPart.CFrame.Z == 56, "roundtrip CFrame position")
+check(math.abs(rtPart.CFrame._r02 - serPart.CFrame._r02) < 1e-4, "roundtrip CFrame rotation")
+check(rtPart.Position.X == 12 and rtPart.Position.Y == 34 and rtPart.Position.Z == 56, "roundtrip Position sync")
+check(math.abs(rtPart.Color.R - 10 / 255) < 1e-2 and math.abs(rtPart.Color.G - 120 / 255) < 1e-2 and math.abs(rtPart.Color.B - 240 / 255) < 1e-2, "roundtrip Color3uint8")
+check(rtPart.Anchored == true and rtPart.Transparency == 0.25 and rtPart.RootPriority == 3, "roundtrip bool/f32/i32")
+check(rtModel ~= nil and rtModel.PrimaryPart == rtPart, "roundtrip Model.PrimaryPart Ref")
+check(rtObj ~= nil and rtObj.Value == rtPart, "roundtrip ObjectValue.Value Ref")
+check(rtPart:HasTag("rig") and rtPart:HasTag("primary") and #rtPart:GetTags() == 2, "roundtrip Tags")
+check(rtPart:GetAttribute("label") == "unit", "roundtrip string attr")
+check(rtPart:GetAttribute("score") == 99.5, "roundtrip number attr")
+check(rtPart:GetAttribute("enabled") == true, "roundtrip bool attr")
+local rtOff = rtPart:GetAttribute("offset")
+check(rtOff ~= nil and rtOff.X == 7 and rtOff.Y == 8 and rtOff.Z == 9, "roundtrip Vector3 attr")
+local rtTint = rtPart:GetAttribute("tint")
+check(rtTint ~= nil and math.abs(rtTint.R - 1) < 1e-3 and math.abs(rtTint.G - 128 / 255) < 1e-3, "roundtrip Color3 attr")
+local rtRange = rtPart:GetAttribute("range")
+check(rtRange ~= nil and rtRange.Min == 1 and rtRange.Max == 10, "roundtrip NumberRange attr")
+local rtPad = rtPart:GetAttribute("pad")
+check(rtPad ~= nil and rtPad.X.Scale == 0.5 and rtPad.X.Offset == 12 and rtPad.Y.Scale == 1 and rtPad.Y.Offset == -4, "roundtrip UDim2 attr")
+
+local binModel = roblox.serializeModel({ serFolder })
+check(string.sub(binModel, 1, 8) == "<roblox!", "serializeModel emits binary header")
+local rtRoots = roblox.deserializeModel(binModel)
+check(#rtRoots == 1 and rtRoots[1].Name == "Assets", "serializeModel root")
+check(rtRoots[1]:FindFirstChild("Data", true).Source == serMod.Source, "serializeModel ModuleScript.Source")
+check(rtRoots[1]:FindFirstChild("RootPart", true).Color ~= nil, "serializeModel Part.Color")
+
 print(string.format("rbxl binary tests: %d passed, %d failed", passed, failed))
 if failed > 0 then
 	process.exit(1)

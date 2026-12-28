@@ -1,0 +1,1389 @@
+namespace lune_blood
+
+// Pure-Blood Roblox Binary Place/Model (.rbxl / .rbxm) serializer.
+// Consumes `[is_place:u8, RBXB v1 wire buffer]` (same wire tags as rbxl_binary.blood)
+// and emits a valid Roblox binary file readable by both lune-blood and upstream lune.
+
+pub const RW_COMPRESS_RAW: u8 = 0u8
+pub const RW_COMPRESS_ZSTD: u8 = 1u8
+pub const RW_COMPRESS_LZ4: u8 = 2u8
+
+const RW_MIN_COMPRESS_BYTES: u64 = 64u64
+const RW_LZ4_HASH_BITS: u64 = 12u64
+const RW_LZ4_HASH_SIZE: u64 = 4096u64
+const RW_LZ4_MAX_DIST: u64 = 65535u64
+const RW_LZ4_MIN_MATCH: u64 = 4u64
+
+priv fn rw_u16_le(d: [u8], off: u64) -> u16 {
+    (d[off].to_u16()) | (d[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn rw_u32_le(d: [u8], off: u64) -> u32 {
+    d[off].to_u32()
+        | (d[off + 1u64].to_u32() << 8u32)
+        | (d[off + 2u64].to_u32() << 16u32)
+        | (d[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn rw_i32_le(d: [u8], off: u64) -> i32 {
+    rw_u32_le(d, off).to_i32()
+}
+
+priv fn rw_u64_le(d: [u8], off: u64) -> u64 {
+    rw_u32_le(d, off).to_u64() | (rw_u32_le(d, off + 4u64).to_u64() << 32u64)
+}
+
+priv fn rw_i64_le(d: [u8], off: u64) -> i64 {
+    rw_u64_le(d, off).to_i64()
+}
+
+priv fn rw_f32_le(d: [u8], off: u64) -> f32 {
+    std.f32.from_bits(rw_u32_le(d, off))
+}
+
+priv fn rw_zigzag_u32(v: i32) -> u32 {
+    ((v << 1i32) ^ (v >> 31i32)).to_u32()
+}
+
+priv fn rw_zigzag_u64(v: i64) -> u64 {
+    ((v << 1i64) ^ (v >> 63i64)).to_u64()
+}
+
+priv fn rw_rot_f32_bits(bits: u32) -> u32 {
+    (bits << 1u32) | (bits >> 31u32)
+}
+
+priv fn rw_push_interleaved_u32(mut out: std.bytes.Bytes, vals: [u32]) {
+    let n = vals.len()
+    let b: u64 = 0u64
+    while b < 4u64 {
+        let shift = ((3u64 - b) * 8u64).to_u32()
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(((vals[i] >> shift) & 255u32).to_u8())
+            i = i + 1u64
+        }
+        b = b + 1u64
+    }
+}
+
+priv fn rw_push_interleaved_u64(mut out: std.bytes.Bytes, vals: [u64]) {
+    let n = vals.len()
+    let b: u64 = 0u64
+    while b < 8u64 {
+        let shift = ((7u64 - b) * 8u64)
+        let i: u64 = 0u64
+        while i < n {
+            out.push_byte(((vals[i] >> shift) & 255u64).to_u8())
+            i = i + 1u64
+        }
+        b = b + 1u64
+    }
+}
+
+priv fn rw_lz4_hash4(src: [u8], pos: u64) -> u64 {
+    let v = src[pos].to_u32()
+        | (src[pos + 1u64].to_u32() << 8u32)
+        | (src[pos + 2u64].to_u32() << 16u32)
+        | (src[pos + 3u64].to_u32() << 24u32)
+    let h = v.wrapping_mul(2654435761u32) >> (32u32 - RW_LZ4_HASH_BITS.to_u32())
+    h.to_u64() & (RW_LZ4_HASH_SIZE - 1u64)
+}
+
+priv fn rw_lz4_push_len(mut out: std.bytes.Bytes, extra: u64) {
+    let rem = extra
+    while rem >= 255u64 {
+        out.push_byte(255u8)
+        rem = rem - 255u64
+    }
+    out.push_byte(rem.to_u8())
+}
+
+// Clean-room pure-Blood LZ4 block encoder (pairs with lz4_block_decompress).
+pub fn lz4_block_compress(src: [u8]) -> Vec<u8> {
+    let n = src.len()
+    let out = std.bytes.Bytes.with_capacity(n + (n / 255u64) + 16u64)
+    if n == 0u64 {
+        return out.into_vec()
+    }
+    if n < 13u64 {
+        let tok: u8 = if n >= 15u64 { 0xF0u8 } else { (n << 4u64).to_u8() }
+        out.push_byte(tok)
+        if n >= 15u64 {
+            rw_lz4_push_len(mut out, n - 15u64)
+        }
+        out.push_bytes(src)
+        return out.into_vec()
+    }
+
+    let table = Vec.with_capacity<i64>(RW_LZ4_HASH_SIZE)
+    let ti: u64 = 0u64
+    while ti < RW_LZ4_HASH_SIZE {
+        table.push(-1i64)
+        ti = ti + 1u64
+    }
+
+    let anchor: u64 = 0u64
+    let ip: u64 = 0u64
+    let mflimit = n - 12u64
+    let match_limit = n - 5u64
+
+    while ip <= mflimit {
+        let h = rw_lz4_hash4(src, ip)
+        let ref_i = table[h]
+        table[h] = ip.to_i64()
+
+        let found = false
+        let cand: u64 = 0u64
+        if ref_i >= 0i64 {
+            cand = ref_i.to_u64()
+            let dist = ip - cand
+            if dist > 0u64 && dist <= RW_LZ4_MAX_DIST {
+                if src[cand] == src[ip]
+                    && src[cand + 1u64] == src[ip + 1u64]
+                    && src[cand + 2u64] == src[ip + 2u64]
+                    && src[cand + 3u64] == src[ip + 3u64]
+                {
+                    found = true
+                }
+            }
+        }
+
+        if !found {
+            ip = ip + 1u64
+            continue
+        }
+
+        // Extend match forward while respecting the 5-byte trailing literal rule.
+        let mlen: u64 = RW_LZ4_MIN_MATCH
+        while ip + mlen < match_limit && src[cand + mlen] == src[ip + mlen] {
+            mlen = mlen + 1u64
+        }
+
+        let lit_len = ip - anchor
+        let offset = ip - cand
+        let ml_code = mlen - RW_LZ4_MIN_MATCH
+        let tok_hi: u8 = if lit_len >= 15u64 { 15u8 } else { lit_len.to_u8() }
+        let tok_lo: u8 = if ml_code >= 15u64 { 15u8 } else { ml_code.to_u8() }
+        out.push_byte((tok_hi << 4u8) | tok_lo)
+        if lit_len >= 15u64 {
+            rw_lz4_push_len(mut out, lit_len - 15u64)
+        }
+        if lit_len > 0u64 {
+            out.push_bytes(src[anchor..ip])
+        }
+        out.push_byte((offset & 255u64).to_u8())
+        out.push_byte(((offset >> 8u64) & 255u64).to_u8())
+        if ml_code >= 15u64 {
+            rw_lz4_push_len(mut out, ml_code - 15u64)
+        }
+
+        ip = ip + mlen
+        anchor = ip
+        if ip > 2u64 && ip <= mflimit {
+            let h_prev = rw_lz4_hash4(src, ip - 2u64)
+            table[h_prev] = (ip - 2u64).to_i64()
+        }
+    }
+
+    // Trailing literal sequence (no offset / match).
+    let tail_len = n - anchor
+    let tok_hi: u8 = if tail_len >= 15u64 { 15u8 } else { tail_len.to_u8() }
+    out.push_byte(tok_hi << 4u8)
+    if tail_len >= 15u64 {
+        rw_lz4_push_len(mut out, tail_len - 15u64)
+    }
+    if tail_len > 0u64 {
+        out.push_bytes(src[anchor..n])
+    }
+    out.into_vec()
+}
+
+priv fn rw_push_chunk(mut out: std.bytes.Bytes, tag: str, payload: [u8], compress_mode: u8) {
+    out.push_str(tag)
+    let ulen = payload.len()
+    if compress_mode != RW_COMPRESS_RAW && ulen >= RW_MIN_COMPRESS_BYTES {
+        let comp = if compress_mode == RW_COMPRESS_ZSTD {
+            std.compress.zstd.compress(payload)
+        } else {
+            lz4_block_compress(payload)
+        }
+        if comp.len() < ulen {
+            out.push_u32_le(comp.len().to_u32())
+            out.push_u32_le(ulen.to_u32())
+            out.push_u32_le(0u32)
+            out.push_bytes(comp)
+            return
+        }
+    }
+    out.push_u32_le(0u32)
+    out.push_u32_le(ulen.to_u32())
+    out.push_u32_le(0u32)
+    if ulen > 0u64 {
+        out.push_bytes(payload)
+    }
+}
+
+priv fn rw_approx_eq(a: f32, b: f32) -> bool {
+    let diff = a - b
+    diff > -1e-5f32 && diff < 1e-5f32
+}
+
+// Return Roblox binary CFrame orientation ID (1..=36) if the 3x3 row-major matrix
+// is an exact axis-aligned right-handed rotation, or 0 for a raw 9-float matrix.
+priv fn rw_find_orient_id(mat_bytes: [u8]) -> u8 {
+    if mat_bytes.len() < 36u64 {
+        return 0u8
+    }
+    let r00 = rw_f32_le(mat_bytes, 0u64)
+    let r01 = rw_f32_le(mat_bytes, 4u64)
+    let r02 = rw_f32_le(mat_bytes, 8u64)
+    let r10 = rw_f32_le(mat_bytes, 12u64)
+    let r11 = rw_f32_le(mat_bytes, 16u64)
+    let r12 = rw_f32_le(mat_bytes, 20u64)
+    let r20 = rw_f32_le(mat_bytes, 24u64)
+    let r21 = rw_f32_le(mat_bytes, 28u64)
+    let r22 = rw_f32_le(mat_bytes, 32u64)
+
+    let nx: [f32; 6] = [1.0f32, 0.0f32, 0.0f32, -1.0f32, 0.0f32, 0.0f32]
+    let ny: [f32; 6] = [0.0f32, 1.0f32, 0.0f32, 0.0f32, -1.0f32, 0.0f32]
+    let nz: [f32; 6] = [0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, -1.0f32]
+
+    let i0: u64 = 0u64
+    while i0 < 6u64 {
+        if rw_approx_eq(r00, nx[i0]) && rw_approx_eq(r10, ny[i0]) && rw_approx_eq(r20, nz[i0]) {
+            let i1: u64 = 0u64
+            while i1 < 6u64 {
+                if rw_approx_eq(r01, nx[i1]) && rw_approx_eq(r11, ny[i1]) && rw_approx_eq(r21, nz[i1]) {
+                    let c2x = ny[i0] * nz[i1] - nz[i0] * ny[i1]
+                    let c2y = nz[i0] * nx[i1] - nx[i0] * nz[i1]
+                    let c2z = nx[i0] * ny[i1] - ny[i0] * nx[i1]
+                    if (c2x != 0.0f32 || c2y != 0.0f32 || c2z != 0.0f32)
+                        && rw_approx_eq(r02, c2x)
+                        && rw_approx_eq(r12, c2y)
+                        && rw_approx_eq(r22, c2z)
+                    {
+                        return (i0 * 6u64 + i1 + 1u64).to_u8()
+                    }
+                }
+                i1 = i1 + 1u64
+            }
+        }
+        i0 = i0 + 1u64
+    }
+    0u8
+}
+
+priv fn rw_is_basepart(cls: str) -> bool {
+    cls == "Part"
+        || cls == "MeshPart"
+        || cls == "WedgePart"
+        || cls == "CornerWedgePart"
+        || cls == "TrussPart"
+        || cls == "Seat"
+        || cls == "VehicleSeat"
+        || cls == "SpawnLocation"
+}
+
+priv fn rw_clamp_u8_color(v: f32) -> u8 {
+    let c = if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+    (c * 255.0f32 + 0.5f32).to_u32().to_u8()
+}
+
+priv fn rw_str_from_bytes(b: [u8]) -> str {
+    try {
+        std.text.from_utf8_slice(b)?
+    } catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(b),
+    }
+}
+
+priv fn rw_val_size(tag: u8, d: [u8], off: u64, n: u64) -> u64 fails { std.Malformed } {
+    if tag == VAL_NIL { return 0u64 }
+    if tag == VAL_BOOL || tag == VAL_FACES || tag == VAL_AXES { return 1u64 }
+    if tag == VAL_COLOR3_U8 { return 3u64 }
+    if tag == VAL_I32 || tag == VAL_F32 || tag == VAL_BRICKCOLOR || tag == VAL_ENUM || tag == VAL_REF || tag == VAL_STR_ID {
+        return 4u64
+    }
+    if tag == VAL_VEC3I16 { return 6u64 }
+    if tag == VAL_I64 || tag == VAL_F64 || tag == VAL_VEC2 || tag == VAL_UDIM || tag == VAL_NUMBER_RANGE || tag == VAL_ENUM_ITEM {
+        return 8u64
+    }
+    if tag == VAL_VEC3 || tag == VAL_COLOR3 { return 12u64 }
+    if tag == VAL_UDIM2 || tag == VAL_RECT { return 16u64 }
+    if tag == VAL_RAY { return 24u64 }
+    if tag == VAL_CFRAME { return 48u64 }
+    if tag == VAL_STR_RAW {
+        if off + 4u64 > n { fail std.Malformed { at: off } }
+        let sl = rw_u32_le(d, off).to_u64()
+        return 4u64 + sl
+    }
+    if tag == VAL_NUMBER_SEQ {
+        if off + 4u64 > n { fail std.Malformed { at: off } }
+        let kc = rw_u32_le(d, off).to_u64()
+        return 4u64 + kc * 12u64
+    }
+    if tag == VAL_COLOR_SEQ {
+        if off + 4u64 > n { fail std.Malformed { at: off } }
+        let kc = rw_u32_le(d, off).to_u64()
+        return 4u64 + kc * 16u64
+    }
+    if tag == VAL_PHYS_PROPS {
+        if off + 1u64 > n { fail std.Malformed { at: off } }
+        if d[off] != 0u8 { return 21u64 }
+        return 1u64
+    }
+    if tag == VAL_FONT {
+        if off + 4u64 > n { fail std.Malformed { at: off } }
+        let fl = rw_u32_le(d, off).to_u64()
+        return 4u64 + fl + 3u64
+    }
+    fail std.Malformed { at: off }
+}
+
+priv struct RwInst {
+    parent_idx: i32
+    class_name_id: u32
+    name_str_id: u32
+    class_id: u32
+    local_idx: u32
+}
+
+priv struct RwEntry {
+    inst_idx: u32
+    key_id: u32
+    tag: u8
+    val_off: u64
+    val_len: u64
+}
+
+priv struct RwClass {
+    class_id: u32
+    name_id: u32
+    is_basepart: bool
+    has_root: bool
+    inst_indices: Vec<u32>
+    prop_names: Vec<u32>
+    prop_map: Map<u32, u64>
+    prop_buckets: Vec<Vec<u64>>
+    has_cframe: bool
+}
+
+priv fn rw_numeric_as_f64(tag: u8, d: [u8], off: u64) -> f64 {
+    if tag == VAL_I32 { return rw_i32_le(d, off).to_f64() }
+    if tag == VAL_I64 { return rw_i64_le(d, off).to_f64() }
+    if tag == VAL_F32 { return rw_f32_le(d, off).to_f64() }
+    if tag == VAL_F64 {
+        let bits = rw_u64_le(d, off)
+        return std.f64.from_bits(bits)
+    }
+    0.0
+}
+
+priv fn rw_numeric_as_f32(tag: u8, d: [u8], off: u64) -> f32 {
+    if tag == VAL_F32 { return rw_f32_le(d, off) }
+    rw_numeric_as_f64(tag, d, off).to_f32()
+}
+
+priv fn rw_numeric_as_i32(tag: u8, d: [u8], off: u64) -> i32 {
+    if tag == VAL_I32 { return rw_i32_le(d, off) }
+    rw_numeric_as_f64(tag, d, off).to_i32()
+}
+
+priv fn rw_numeric_as_i64(tag: u8, d: [u8], off: u64) -> i64 {
+    if tag == VAL_I64 { return rw_i64_le(d, off) }
+    rw_numeric_as_f64(tag, d, off).to_i64()
+}
+
+priv fn rw_choose_prop_type(entries: [u64], all_props: [RwEntry], prop_name: str, is_basepart: bool) -> u8 {
+    if prop_name == "Color3uint8" || (is_basepart && prop_name == "Color") {
+        return 0x1Au8
+    }
+    let saw_i32 = false
+    let saw_i64 = false
+    let saw_f32 = false
+    let saw_f64 = false
+    let base: u8 = 0u8
+    for ei in entries {
+        let t = all_props[ei].tag
+        if t == VAL_NIL { continue }
+        if t == VAL_I32 { saw_i32 = true; continue }
+        if t == VAL_I64 { saw_i64 = true; continue }
+        if t == VAL_F32 { saw_f32 = true; continue }
+        if t == VAL_F64 { saw_f64 = true; continue }
+        if base == 0u8 {
+            base = t
+        }
+    }
+    if base == 0u8 {
+        if saw_f64 { return 0x05u8 }
+        if saw_i64 { return 0x1Bu8 }
+        if saw_f32 { return 0x04u8 }
+        if saw_i32 { return 0x03u8 }
+        return 0u8
+    }
+    if base == VAL_STR_RAW || base == VAL_STR_ID { return 0x01u8 }
+    if base == VAL_BOOL { return 0x02u8 }
+    if base == VAL_UDIM { return 0x06u8 }
+    if base == VAL_UDIM2 { return 0x07u8 }
+    if base == VAL_RAY { return 0x08u8 }
+    if base == VAL_FACES { return 0x09u8 }
+    if base == VAL_AXES { return 0x0Au8 }
+    if base == VAL_BRICKCOLOR { return 0x0Bu8 }
+    if base == VAL_COLOR3 { return 0x0Cu8 }
+    if base == VAL_COLOR3_U8 { return 0x1Au8 }
+    if base == VAL_VEC2 { return 0x0Du8 }
+    if base == VAL_VEC3 { return 0x0Eu8 }
+    if base == VAL_CFRAME { return 0x10u8 }
+    if base == VAL_ENUM || base == VAL_ENUM_ITEM { return 0x12u8 }
+    if base == VAL_REF { return 0x13u8 }
+    if base == VAL_VEC3I16 { return 0x14u8 }
+    if base == VAL_NUMBER_SEQ { return 0x15u8 }
+    if base == VAL_COLOR_SEQ { return 0x16u8 }
+    if base == VAL_NUMBER_RANGE { return 0x17u8 }
+    if base == VAL_RECT { return 0x18u8 }
+    if base == VAL_PHYS_PROPS { return 0x19u8 }
+    if base == VAL_FONT { return 0x20u8 }
+    0u8
+}
+
+priv fn rw_encode_attributes_blob(
+    d: [u8],
+    strs: [str],
+    attrs: [RwEntry],
+    indices: [u64]
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    if indices.is_empty() {
+        return out.into_vec()
+    }
+    let enc_count: u32 = 0u32
+    let body = std.bytes.Bytes.with_capacity(64u64)
+    for ai in indices {
+        let e = attrs[ai]
+        if e.key_id.to_u64() >= strs.len() { continue }
+        let key = strs[e.key_id.to_u64()]
+        let off = e.val_off
+        let t = e.tag
+
+        if t == VAL_STR_RAW {
+            let sl = rw_u32_le(d, off).to_u64()
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x02u8)
+            body.push_u32_le(sl.to_u32())
+            if sl > 0u64 { body.push_bytes(d[(off + 4u64)..(off + 4u64 + sl)]) }
+            enc_count = enc_count + 1u32
+        } else if t == VAL_STR_ID {
+            let sid = rw_u32_le(d, off).to_u64()
+            let sv = if sid < strs.len() { strs[sid] } else { "" }
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x02u8)
+            body.push_u32_le(sv.len().to_u32())
+            body.push_str(sv)
+            enc_count = enc_count + 1u32
+        } else if t == VAL_BOOL {
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x03u8)
+            body.push_byte(if d[off] != 0u8 { 1u8 } else { 0u8 })
+            enc_count = enc_count + 1u32
+        } else if t == VAL_F32 {
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x05u8)
+            body.push_bytes(d[off..(off + 4u64)])
+            enc_count = enc_count + 1u32
+        } else if t == VAL_F64 || t == VAL_I32 || t == VAL_I64 {
+            let fv = rw_numeric_as_f64(t, d, off)
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x06u8)
+            body.push_u64_le(std.f64.to_bits(fv))
+            enc_count = enc_count + 1u32
+        } else if t == VAL_UDIM {
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x09u8)
+            body.push_bytes(d[off..(off + 8u64)])
+            enc_count = enc_count + 1u32
+        } else if t == VAL_UDIM2 {
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x0Au8)
+            body.push_bytes(d[off..(off + 16u64)])
+            enc_count = enc_count + 1u32
+        } else if t == VAL_BRICKCOLOR {
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x0Eu8)
+            body.push_bytes(d[off..(off + 4u64)])
+            enc_count = enc_count + 1u32
+        } else if t == VAL_COLOR3 {
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x0Fu8)
+            body.push_bytes(d[off..(off + 12u64)])
+            enc_count = enc_count + 1u32
+        } else if t == VAL_VEC2 {
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x10u8)
+            body.push_bytes(d[off..(off + 8u64)])
+            enc_count = enc_count + 1u32
+        } else if t == VAL_VEC3 {
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x11u8)
+            body.push_bytes(d[off..(off + 12u64)])
+            enc_count = enc_count + 1u32
+        } else if t == VAL_CFRAME {
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x14u8)
+            body.push_bytes(d[off..(off + 12u64)])
+            let oid = rw_find_orient_id(d[(off + 12u64)..(off + 48u64)])
+            body.push_byte(oid)
+            if oid == 0u8 {
+                body.push_bytes(d[(off + 12u64)..(off + 48u64)])
+            }
+            enc_count = enc_count + 1u32
+        } else if t == VAL_ENUM_ITEM {
+            let eid = rw_u32_le(d, off).to_u64()
+            let eval = rw_u32_le(d, off + 4u64)
+            let ename = if eid < strs.len() { strs[eid] } else { "" }
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x15u8)
+            body.push_u32_le(ename.len().to_u32())
+            body.push_str(ename)
+            body.push_u32_le(eval)
+            enc_count = enc_count + 1u32
+        } else if t == VAL_NUMBER_SEQ {
+            let kc = rw_u32_le(d, off).to_u64()
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x17u8)
+            body.push_u32_le(kc.to_u32())
+            let k: u64 = 0u64
+            while k < kc {
+                let kp = off + 4u64 + k * 12u64
+                // Attribute blob order: envelope, time, value
+                body.push_bytes(d[(kp + 8u64)..(kp + 12u64)])
+                body.push_bytes(d[kp..(kp + 4u64)])
+                body.push_bytes(d[(kp + 4u64)..(kp + 8u64)])
+                k = k + 1u64
+            }
+            enc_count = enc_count + 1u32
+        } else if t == VAL_COLOR_SEQ {
+            let kc = rw_u32_le(d, off).to_u64()
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x19u8)
+            body.push_u32_le(kc.to_u32())
+            let k: u64 = 0u64
+            while k < kc {
+                let kp = off + 4u64 + k * 16u64
+                // Attribute blob order: envelope(0), time, r, g, b
+                body.push_u32_le(0u32)
+                body.push_bytes(d[kp..(kp + 16u64)])
+                k = k + 1u64
+            }
+            enc_count = enc_count + 1u32
+        } else if t == VAL_NUMBER_RANGE {
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x1Bu8)
+            body.push_bytes(d[off..(off + 8u64)])
+            enc_count = enc_count + 1u32
+        } else if t == VAL_RECT {
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x1Cu8)
+            body.push_bytes(d[off..(off + 16u64)])
+            enc_count = enc_count + 1u32
+        } else if t == VAL_FONT {
+            let fl = rw_u32_le(d, off).to_u64()
+            let weight = rw_u16_le(d, off + 4u64 + fl)
+            let style = d[off + 4u64 + fl + 2u64]
+            body.push_u32_le(key.len().to_u32())
+            body.push_str(key)
+            body.push_byte(0x21u8)
+            body.push_u16_le(weight)
+            body.push_byte(style)
+            body.push_u32_le(fl.to_u32())
+            if fl > 0u64 { body.push_bytes(d[(off + 4u64)..(off + 4u64 + fl)]) }
+            body.push_u32_le(0u32) // cachedFaceId len
+            enc_count = enc_count + 1u32
+        }
+    }
+    if enc_count == 0u32 {
+        return out.into_vec()
+    }
+    out.push_u32_le(enc_count)
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+pub fn rbxl_serialize_binary_with_mode(req: [u8], compress_mode: u8) -> Vec<u8> fails { std.Malformed } {
+    if req.len() < 29u64 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let is_place = req[0] != 0u8
+    let d = req[1..req.len()]
+    let n = d.len()
+    if d[0] != 82u8 || d[1] != 66u8 || d[2] != 88u8 || d[3] != 66u8 || rw_u32_le(d, 4u64) != 1u32 {
+        fail std.Malformed { at: 0u64 }
+    }
+    let str_count = rw_u32_le(d, 8u64).to_u64()
+    let inst_count = rw_u32_le(d, 12u64).to_u64()
+    let prop_count = rw_u32_le(d, 16u64).to_u64()
+    let attr_count = rw_u32_le(d, 20u64).to_u64()
+    let tag_count = rw_u32_le(d, 24u64).to_u64()
+    let off: u64 = 28u64
+
+    let strs = Vec.with_capacity<str>(str_count)
+    let si: u64 = 0u64
+    while si < str_count {
+        if off + 4u64 > n { fail std.Malformed { at: off } }
+        let sl = rw_u32_le(d, off).to_u64()
+        off = off + 4u64
+        if off + sl > n { fail std.Malformed { at: off } }
+        strs.push(rw_str_from_bytes(d[off..(off + sl)]))
+        off = off + sl
+        si = si + 1u64
+    }
+
+    let insts = Vec.with_capacity<RwInst>(inst_count)
+    let classes = Vec.new<RwClass>()
+    let cls_map = Map.new<u32, u64>()
+    let inst_attr_buckets = Vec.with_capacity<Vec<u64>>(inst_count)
+    let inst_tag_buckets = Vec.with_capacity<Vec<u32>>(inst_count)
+
+    let ii: u64 = 0u64
+    while ii < inst_count {
+        if off + 16u64 > n { fail std.Malformed { at: off } }
+        let pidx = rw_i32_le(d, off + 4u64)
+        let cname_id = rw_u32_le(d, off + 8u64)
+        let name_id = rw_u32_le(d, off + 12u64)
+        off = off + 16u64
+        if cname_id.to_u64() >= strs.len() { fail std.Malformed { at: off } }
+
+        let cid_u64: u64 = match cls_map.lookup(cname_id) {
+            .Some(existing) => existing,
+            .None => {
+                let id = classes.len()
+                let cname = strs[cname_id.to_u64()]
+                cls_map.insert(cname_id, id)
+                classes.push(RwClass {
+                    class_id: id.to_u32(),
+                    name_id: cname_id,
+                    is_basepart: rw_is_basepart(cname),
+                    has_root: false,
+                    inst_indices: Vec.new<u32>(),
+                    prop_names: Vec.new<u32>(),
+                    prop_map: Map.new<u32, u64>(),
+                    prop_buckets: Vec.new<Vec<u64>>(),
+                    has_cframe: false,
+                })
+                id
+            }
+        }
+        let local_idx = classes[cid_u64].inst_indices.len().to_u32()
+        classes[cid_u64].inst_indices.push(ii.to_u32())
+        if is_place && pidx < 0i32 {
+            classes[cid_u64].has_root = true
+        }
+        insts.push(RwInst {
+            parent_idx: pidx,
+            class_name_id: cname_id,
+            name_str_id: name_id,
+            class_id: cid_u64.to_u32(),
+            local_idx,
+        })
+        inst_attr_buckets.push(Vec.new<u64>())
+        inst_tag_buckets.push(Vec.new<u32>())
+        ii = ii + 1u64
+    }
+
+    let props = Vec.with_capacity<RwEntry>(prop_count)
+    let pi: u64 = 0u64
+    while pi < prop_count {
+        if off + 9u64 > n { fail std.Malformed { at: off } }
+        let inst_idx = rw_u32_le(d, off)
+        let pname_id = rw_u32_le(d, off + 4u64)
+        let tag = d[off + 8u64]
+        off = off + 9u64
+        let vlen = rw_val_size(tag, d, off, n)?
+        if off + vlen > n { fail std.Malformed { at: off } }
+        let entry_idx = props.len()
+        props.push(RwEntry { inst_idx, key_id: pname_id, tag, val_off: off, val_len: vlen })
+        off = off + vlen
+
+        if inst_idx.to_u64() < insts.len() && pname_id.to_u64() < strs.len() {
+            let pname = strs[pname_id.to_u64()]
+            if pname != "Name" && pname != "Tags" && pname != "AttributesSerialize" {
+                let cid = insts[inst_idx.to_u64()].class_id.to_u64()
+                if pname == "CFrame" && classes[cid].is_basepart {
+                    classes[cid].has_cframe = true
+                }
+                let bi: u64 = match classes[cid].prop_map.lookup(pname_id) {
+                    .Some(existing) => existing,
+                    .None => {
+                        let new_bi = classes[cid].prop_buckets.len()
+                        classes[cid].prop_map.insert(pname_id, new_bi)
+                        classes[cid].prop_names.push(pname_id)
+                        classes[cid].prop_buckets.push(Vec.new<u64>())
+                        new_bi
+                    }
+                }
+                classes[cid].prop_buckets[bi].push(entry_idx)
+            }
+        }
+        pi = pi + 1u64
+    }
+
+    let attrs = Vec.with_capacity<RwEntry>(attr_count)
+    let ai: u64 = 0u64
+    while ai < attr_count {
+        if off + 9u64 > n { fail std.Malformed { at: off } }
+        let inst_idx = rw_u32_le(d, off)
+        let key_id = rw_u32_le(d, off + 4u64)
+        let tag = d[off + 8u64]
+        off = off + 9u64
+        let vlen = rw_val_size(tag, d, off, n)?
+        if off + vlen > n { fail std.Malformed { at: off } }
+        let eidx = attrs.len()
+        attrs.push(RwEntry { inst_idx, key_id, tag, val_off: off, val_len: vlen })
+        off = off + vlen
+        if inst_idx.to_u64() < insts.len() {
+            inst_attr_buckets[inst_idx.to_u64()].push(eidx)
+        }
+        ai = ai + 1u64
+    }
+
+    let ti: u64 = 0u64
+    while ti < tag_count {
+        if off + 8u64 > n { fail std.Malformed { at: off } }
+        let inst_idx = rw_u32_le(d, off)
+        let tag_id = rw_u32_le(d, off + 4u64)
+        off = off + 8u64
+        if inst_idx.to_u64() < insts.len() && tag_id.to_u64() < strs.len() {
+            inst_tag_buckets[inst_idx.to_u64()].push(tag_id)
+        }
+        ti = ti + 1u64
+    }
+
+    // Emit 32-byte Roblox binary header
+    let out = std.bytes.Bytes.with_capacity(256u64 + inst_count * 64u64)
+    out.push_bytes(RBXL_MAGIC)
+    out.push_u16_le(0u16)
+    out.push_u32_le(classes.len().to_u32())
+    out.push_u32_le(inst_count.to_u32())
+    out.push_u64_le(0u64)
+
+    // Emit INST chunks (referent == inst_idx, monotonic so deltas are compact)
+    let ci: u64 = 0u64
+    while ci < classes.len() {
+        let cname = strs[classes[ci].name_id.to_u64()]
+        let cnt = classes[ci].inst_indices.len()
+        let is_svc = is_place && classes[ci].has_root
+        let payload = std.bytes.Bytes.with_capacity(16u64 + cname.len() + cnt * 5u64)
+        payload.push_u32_le(ci.to_u32())
+        payload.push_u32_le(cname.len().to_u32())
+        payload.push_str(cname)
+        payload.push_byte(if is_svc { 1u8 } else { 0u8 })
+        payload.push_u32_le(cnt.to_u32())
+
+        let deltas = Vec.with_capacity<u32>(cnt)
+        let prev_ref: i32 = 0i32
+        let k: u64 = 0u64
+        while k < cnt {
+            let r = classes[ci].inst_indices[k].to_i32()
+            deltas.push(rw_zigzag_u32(r - prev_ref))
+            prev_ref = r
+            k = k + 1u64
+        }
+        rw_push_interleaved_u32(mut payload, deltas)
+        if is_svc {
+            let sk: u64 = 0u64
+            while sk < cnt {
+                let idx = classes[ci].inst_indices[sk].to_u64()
+                payload.push_byte(if insts[idx].parent_idx < 0i32 { 1u8 } else { 0u8 })
+                sk = sk + 1u64
+            }
+        }
+        rw_push_chunk(mut out, "INST", payload.view_of(), compress_mode)
+        ci = ci + 1u64
+    }
+
+    // Emit PROP chunks per class
+    ci = 0u64
+    while ci < classes.len() {
+        let cnt = classes[ci].inst_indices.len()
+        let is_bp = classes[ci].is_basepart
+        let has_cf = classes[ci].has_cframe
+
+        // Name property (always emitted)
+        let name_p = std.bytes.Bytes.with_capacity(16u64 + cnt * 16u64)
+        name_p.push_u32_le(ci.to_u32())
+        name_p.push_u32_le(4u32)
+        name_p.push_str("Name")
+        name_p.push_byte(0x01u8)
+        let k: u64 = 0u64
+        while k < cnt {
+            let idx = classes[ci].inst_indices[k].to_u64()
+            let nid = insts[idx].name_str_id.to_u64()
+            let nm = if nid < strs.len() { strs[nid] } else { "" }
+            name_p.push_u32_le(nm.len().to_u32())
+            name_p.push_str(nm)
+            k = k + 1u64
+        }
+        rw_push_chunk(mut out, "PROP", name_p.view_of(), compress_mode)
+
+        // Regular properties
+        let bcount = classes[ci].prop_names.len()
+        let bi: u64 = 0u64
+        while bi < bcount {
+            let pname_id = classes[ci].prop_names[bi]
+            let pname = strs[pname_id.to_u64()]
+            if is_bp && has_cf && pname == "Position" {
+                bi = bi + 1u64
+                continue
+            }
+            let raw_entries = classes[ci].prop_buckets[bi]
+            let out_tid = rw_choose_prop_type(raw_entries, props, pname, is_bp)
+            if out_tid == 0u8 {
+                bi = bi + 1u64
+                continue
+            }
+            let out_name = if is_bp && pname == "Color" { "Color3uint8" } else { pname }
+
+            // Map each local instance index -> entry index (-1 if absent)
+            let slot_entry = Vec.with_capacity<i64>(cnt)
+            let sk: u64 = 0u64
+            while sk < cnt {
+                slot_entry.push(-1i64)
+                sk = sk + 1u64
+            }
+            for ei in raw_entries {
+                let lidx = insts[props[ei].inst_idx.to_u64()].local_idx.to_u64()
+                slot_entry[lidx] = ei.to_i64()
+            }
+
+            let pp = std.bytes.Bytes.with_capacity(16u64 + out_name.len() + cnt * 16u64)
+            pp.push_u32_le(ci.to_u32())
+            pp.push_u32_le(out_name.len().to_u32())
+            pp.push_str(out_name)
+            pp.push_byte(out_tid)
+
+            if out_tid == 0x01u8 {
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 {
+                        let e = props[se.to_u64()]
+                        if e.tag == VAL_STR_RAW {
+                            let sl = rw_u32_le(d, e.val_off).to_u64()
+                            pp.push_u32_le(sl.to_u32())
+                            if sl > 0u64 { pp.push_bytes(d[(e.val_off + 4u64)..(e.val_off + 4u64 + sl)]) }
+                        } else if e.tag == VAL_STR_ID {
+                            let sid = rw_u32_le(d, e.val_off).to_u64()
+                            let sv = if sid < strs.len() { strs[sid] } else { "" }
+                            pp.push_u32_le(sv.len().to_u32())
+                            pp.push_str(sv)
+                        } else {
+                            pp.push_u32_le(0u32)
+                        }
+                    } else {
+                        pp.push_u32_le(0u32)
+                    }
+                    j = j + 1u64
+                }
+            } else if out_tid == 0x02u8 {
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 && props[se.to_u64()].tag == VAL_BOOL && d[props[se.to_u64()].val_off] != 0u8 {
+                        pp.push_byte(1u8)
+                    } else {
+                        pp.push_byte(0u8)
+                    }
+                    j = j + 1u64
+                }
+            } else if out_tid == 0x03u8 {
+                let vals = Vec.with_capacity<u32>(cnt)
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    let v: i32 = if se >= 0i64 {
+                        let e = props[se.to_u64()]
+                        rw_numeric_as_i32(e.tag, d, e.val_off)
+                    } else { 0i32 }
+                    vals.push(rw_zigzag_u32(v))
+                    j = j + 1u64
+                }
+                rw_push_interleaved_u32(mut pp, vals)
+            } else if out_tid == 0x04u8 {
+                let vals = Vec.with_capacity<u32>(cnt)
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    let fv: f32 = if se >= 0i64 {
+                        let e = props[se.to_u64()]
+                        rw_numeric_as_f32(e.tag, d, e.val_off)
+                    } else { 0.0f32 }
+                    vals.push(rw_rot_f32_bits(std.f32.to_bits(fv)))
+                    j = j + 1u64
+                }
+                rw_push_interleaved_u32(mut pp, vals)
+            } else if out_tid == 0x05u8 {
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    let fv: f64 = if se >= 0i64 {
+                        let e = props[se.to_u64()]
+                        rw_numeric_as_f64(e.tag, d, e.val_off)
+                    } else { 0.0 }
+                    pp.push_u64_le(std.f64.to_bits(fv))
+                    j = j + 1u64
+                }
+            } else if out_tid == 0x06u8 {
+                let scales = Vec.with_capacity<u32>(cnt)
+                let offs = Vec.with_capacity<u32>(cnt)
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 && props[se.to_u64()].tag == VAL_UDIM {
+                        let o = props[se.to_u64()].val_off
+                        scales.push(rw_rot_f32_bits(rw_u32_le(d, o)))
+                        offs.push(rw_zigzag_u32(rw_i32_le(d, o + 4u64)))
+                    } else {
+                        scales.push(0u32)
+                        offs.push(0u32)
+                    }
+                    j = j + 1u64
+                }
+                rw_push_interleaved_u32(mut pp, scales)
+                rw_push_interleaved_u32(mut pp, offs)
+            } else if out_tid == 0x07u8 {
+                let sx = Vec.with_capacity<u32>(cnt)
+                let sy = Vec.with_capacity<u32>(cnt)
+                let ox = Vec.with_capacity<u32>(cnt)
+                let oy = Vec.with_capacity<u32>(cnt)
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 && props[se.to_u64()].tag == VAL_UDIM2 {
+                        let o = props[se.to_u64()].val_off
+                        sx.push(rw_rot_f32_bits(rw_u32_le(d, o)))
+                        ox.push(rw_zigzag_u32(rw_i32_le(d, o + 4u64)))
+                        sy.push(rw_rot_f32_bits(rw_u32_le(d, o + 8u64)))
+                        oy.push(rw_zigzag_u32(rw_i32_le(d, o + 12u64)))
+                    } else {
+                        sx.push(0u32); sy.push(0u32); ox.push(0u32); oy.push(0u32)
+                    }
+                    j = j + 1u64
+                }
+                rw_push_interleaved_u32(mut pp, sx)
+                rw_push_interleaved_u32(mut pp, sy)
+                rw_push_interleaved_u32(mut pp, ox)
+                rw_push_interleaved_u32(mut pp, oy)
+            } else if out_tid == 0x08u8 {
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 && props[se.to_u64()].tag == VAL_RAY {
+                        let o = props[se.to_u64()].val_off
+                        pp.push_bytes(d[o..(o + 24u64)])
+                    } else {
+                        let z: u64 = 0u64
+                        while z < 24u64 { pp.push_byte(0u8); z = z + 1u64 }
+                    }
+                    j = j + 1u64
+                }
+            } else if out_tid == 0x09u8 || out_tid == 0x0Au8 {
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 {
+                        pp.push_byte(d[props[se.to_u64()].val_off])
+                    } else {
+                        pp.push_byte(0u8)
+                    }
+                    j = j + 1u64
+                }
+            } else if out_tid == 0x0Bu8 || out_tid == 0x12u8 {
+                let vals = Vec.with_capacity<u32>(cnt)
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 {
+                        let e = props[se.to_u64()]
+                        if e.tag == VAL_ENUM_ITEM {
+                            vals.push(rw_u32_le(d, e.val_off + 4u64))
+                        } else if e.tag == VAL_ENUM || e.tag == VAL_BRICKCOLOR {
+                            vals.push(rw_u32_le(d, e.val_off))
+                        } else if e.tag == VAL_I32 || e.tag == VAL_F32 || e.tag == VAL_F64 || e.tag == VAL_I64 {
+                            vals.push(rw_numeric_as_i32(e.tag, d, e.val_off).to_u32())
+                        } else {
+                            vals.push(0u32)
+                        }
+                    } else {
+                        vals.push(0u32)
+                    }
+                    j = j + 1u64
+                }
+                rw_push_interleaved_u32(mut pp, vals)
+            } else if out_tid == 0x0Cu8 {
+                let rs = Vec.with_capacity<u32>(cnt)
+                let gs = Vec.with_capacity<u32>(cnt)
+                let bs = Vec.with_capacity<u32>(cnt)
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 && props[se.to_u64()].tag == VAL_COLOR3 {
+                        let o = props[se.to_u64()].val_off
+                        rs.push(rw_rot_f32_bits(rw_u32_le(d, o)))
+                        gs.push(rw_rot_f32_bits(rw_u32_le(d, o + 4u64)))
+                        bs.push(rw_rot_f32_bits(rw_u32_le(d, o + 8u64)))
+                    } else {
+                        rs.push(0u32); gs.push(0u32); bs.push(0u32)
+                    }
+                    j = j + 1u64
+                }
+                rw_push_interleaved_u32(mut pp, rs)
+                rw_push_interleaved_u32(mut pp, gs)
+                rw_push_interleaved_u32(mut pp, bs)
+            } else if out_tid == 0x0Du8 {
+                let xs = Vec.with_capacity<u32>(cnt)
+                let ys = Vec.with_capacity<u32>(cnt)
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 && props[se.to_u64()].tag == VAL_VEC2 {
+                        let o = props[se.to_u64()].val_off
+                        xs.push(rw_rot_f32_bits(rw_u32_le(d, o)))
+                        ys.push(rw_rot_f32_bits(rw_u32_le(d, o + 4u64)))
+                    } else {
+                        xs.push(0u32); ys.push(0u32)
+                    }
+                    j = j + 1u64
+                }
+                rw_push_interleaved_u32(mut pp, xs)
+                rw_push_interleaved_u32(mut pp, ys)
+            } else if out_tid == 0x0Eu8 {
+                let xs = Vec.with_capacity<u32>(cnt)
+                let ys = Vec.with_capacity<u32>(cnt)
+                let zs = Vec.with_capacity<u32>(cnt)
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 && props[se.to_u64()].tag == VAL_VEC3 {
+                        let o = props[se.to_u64()].val_off
+                        xs.push(rw_rot_f32_bits(rw_u32_le(d, o)))
+                        ys.push(rw_rot_f32_bits(rw_u32_le(d, o + 4u64)))
+                        zs.push(rw_rot_f32_bits(rw_u32_le(d, o + 8u64)))
+                    } else {
+                        xs.push(0u32); ys.push(0u32); zs.push(0u32)
+                    }
+                    j = j + 1u64
+                }
+                rw_push_interleaved_u32(mut pp, xs)
+                rw_push_interleaved_u32(mut pp, ys)
+                rw_push_interleaved_u32(mut pp, zs)
+            } else if out_tid == 0x10u8 {
+                let xs = Vec.with_capacity<u32>(cnt)
+                let ys = Vec.with_capacity<u32>(cnt)
+                let zs = Vec.with_capacity<u32>(cnt)
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 && props[se.to_u64()].tag == VAL_CFRAME {
+                        let o = props[se.to_u64()].val_off
+                        let oid = rw_find_orient_id(d[(o + 12u64)..(o + 48u64)])
+                        pp.push_byte(oid)
+                        if oid == 0u8 {
+                            pp.push_bytes(d[(o + 12u64)..(o + 48u64)])
+                        }
+                        xs.push(rw_rot_f32_bits(rw_u32_le(d, o)))
+                        ys.push(rw_rot_f32_bits(rw_u32_le(d, o + 4u64)))
+                        zs.push(rw_rot_f32_bits(rw_u32_le(d, o + 8u64)))
+                    } else {
+                        pp.push_byte(0x02u8) // identity
+                        xs.push(0u32); ys.push(0u32); zs.push(0u32)
+                    }
+                    j = j + 1u64
+                }
+                rw_push_interleaved_u32(mut pp, xs)
+                rw_push_interleaved_u32(mut pp, ys)
+                rw_push_interleaved_u32(mut pp, zs)
+            } else if out_tid == 0x13u8 {
+                let deltas = Vec.with_capacity<u32>(cnt)
+                let prev_ref: i32 = 0i32
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    let r: i32 = if se >= 0i64 && props[se.to_u64()].tag == VAL_REF {
+                        rw_i32_le(d, props[se.to_u64()].val_off)
+                    } else { -1i32 }
+                    deltas.push(rw_zigzag_u32(r - prev_ref))
+                    prev_ref = r
+                    j = j + 1u64
+                }
+                rw_push_interleaved_u32(mut pp, deltas)
+            } else if out_tid == 0x14u8 {
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 && props[se.to_u64()].tag == VAL_VEC3I16 {
+                        let o = props[se.to_u64()].val_off
+                        pp.push_bytes(d[o..(o + 6u64)])
+                    } else {
+                        let z: u64 = 0u64
+                        while z < 6u64 { pp.push_byte(0u8); z = z + 1u64 }
+                    }
+                    j = j + 1u64
+                }
+            } else if out_tid == 0x15u8 {
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 && props[se.to_u64()].tag == VAL_NUMBER_SEQ {
+                        let e = props[se.to_u64()]
+                        pp.push_bytes(d[e.val_off..(e.val_off + e.val_len)])
+                    } else {
+                        pp.push_u32_le(0u32)
+                    }
+                    j = j + 1u64
+                }
+            } else if out_tid == 0x16u8 {
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 && props[se.to_u64()].tag == VAL_COLOR_SEQ {
+                        let o = props[se.to_u64()].val_off
+                        let kc = rw_u32_le(d, o).to_u64()
+                        pp.push_u32_le(kc.to_u32())
+                        let kp_i: u64 = 0u64
+                        while kp_i < kc {
+                            let kp = o + 4u64 + kp_i * 16u64
+                            pp.push_bytes(d[kp..(kp + 16u64)])
+                            pp.push_u32_le(0u32) // envelope
+                            kp_i = kp_i + 1u64
+                        }
+                    } else {
+                        pp.push_u32_le(0u32)
+                    }
+                    j = j + 1u64
+                }
+            } else if out_tid == 0x17u8 {
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 && props[se.to_u64()].tag == VAL_NUMBER_RANGE {
+                        let o = props[se.to_u64()].val_off
+                        pp.push_bytes(d[o..(o + 8u64)])
+                    } else {
+                        pp.push_u64_le(0u64)
+                    }
+                    j = j + 1u64
+                }
+            } else if out_tid == 0x18u8 {
+                let a = Vec.with_capacity<u32>(cnt)
+                let b = Vec.with_capacity<u32>(cnt)
+                let c = Vec.with_capacity<u32>(cnt)
+                let e4 = Vec.with_capacity<u32>(cnt)
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 && props[se.to_u64()].tag == VAL_RECT {
+                        let o = props[se.to_u64()].val_off
+                        a.push(rw_rot_f32_bits(rw_u32_le(d, o)))
+                        b.push(rw_rot_f32_bits(rw_u32_le(d, o + 4u64)))
+                        c.push(rw_rot_f32_bits(rw_u32_le(d, o + 8u64)))
+                        e4.push(rw_rot_f32_bits(rw_u32_le(d, o + 12u64)))
+                    } else {
+                        a.push(0u32); b.push(0u32); c.push(0u32); e4.push(0u32)
+                    }
+                    j = j + 1u64
+                }
+                rw_push_interleaved_u32(mut pp, a)
+                rw_push_interleaved_u32(mut pp, b)
+                rw_push_interleaved_u32(mut pp, c)
+                rw_push_interleaved_u32(mut pp, e4)
+            } else if out_tid == 0x19u8 {
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 && props[se.to_u64()].tag == VAL_PHYS_PROPS {
+                        let e = props[se.to_u64()]
+                        pp.push_bytes(d[e.val_off..(e.val_off + e.val_len)])
+                    } else {
+                        pp.push_byte(0u8)
+                    }
+                    j = j + 1u64
+                }
+            } else if out_tid == 0x1Au8 {
+                let rs = Vec.with_capacity<u8>(cnt)
+                let gs = Vec.with_capacity<u8>(cnt)
+                let bs = Vec.with_capacity<u8>(cnt)
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 {
+                        let e = props[se.to_u64()]
+                        if e.tag == VAL_COLOR3_U8 {
+                            rs.push(d[e.val_off])
+                            gs.push(d[e.val_off + 1u64])
+                            bs.push(d[e.val_off + 2u64])
+                        } else if e.tag == VAL_COLOR3 {
+                            rs.push(rw_clamp_u8_color(rw_f32_le(d, e.val_off)))
+                            gs.push(rw_clamp_u8_color(rw_f32_le(d, e.val_off + 4u64)))
+                            bs.push(rw_clamp_u8_color(rw_f32_le(d, e.val_off + 8u64)))
+                        } else {
+                            rs.push(163u8); gs.push(162u8); bs.push(165u8)
+                        }
+                    } else {
+                        rs.push(163u8); gs.push(162u8); bs.push(165u8)
+                    }
+                    j = j + 1u64
+                }
+                pp.push_bytes(rs)
+                pp.push_bytes(gs)
+                pp.push_bytes(bs)
+            } else if out_tid == 0x1Bu8 {
+                let vals = Vec.with_capacity<u64>(cnt)
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    let v: i64 = if se >= 0i64 {
+                        let e = props[se.to_u64()]
+                        rw_numeric_as_i64(e.tag, d, e.val_off)
+                    } else { 0i64 }
+                    vals.push(rw_zigzag_u64(v))
+                    j = j + 1u64
+                }
+                rw_push_interleaved_u64(mut pp, vals)
+            } else if out_tid == 0x20u8 {
+                let j: u64 = 0u64
+                while j < cnt {
+                    let se = slot_entry[j]
+                    if se >= 0i64 && props[se.to_u64()].tag == VAL_FONT {
+                        let o = props[se.to_u64()].val_off
+                        let fl = rw_u32_le(d, o).to_u64()
+                        pp.push_u32_le(fl.to_u32())
+                        if fl > 0u64 { pp.push_bytes(d[(o + 4u64)..(o + 4u64 + fl)]) }
+                        pp.push_bytes(d[(o + 4u64 + fl)..(o + 4u64 + fl + 3u64)])
+                        pp.push_u32_le(0u32) // cachedFaceId len
+                    } else {
+                        pp.push_u32_le(0u32)
+                        pp.push_u16_le(400u16)
+                        pp.push_byte(0u8)
+                        pp.push_u32_le(0u32)
+                    }
+                    j = j + 1u64
+                }
+            }
+
+            rw_push_chunk(mut out, "PROP", pp.view_of(), compress_mode)
+            bi = bi + 1u64
+        }
+
+        // Tags chunk (if any instance of this class has tags)
+        let any_tags = false
+        k = 0u64
+        while k < cnt {
+            let idx = classes[ci].inst_indices[k].to_u64()
+            if !inst_tag_buckets[idx].is_empty() { any_tags = true; break }
+            k = k + 1u64
+        }
+        if any_tags {
+            let tp = std.bytes.Bytes.with_capacity(16u64 + cnt * 16u64)
+            tp.push_u32_le(ci.to_u32())
+            tp.push_u32_le(4u32)
+            tp.push_str("Tags")
+            tp.push_byte(0x01u8)
+            k = 0u64
+            while k < cnt {
+                let idx = classes[ci].inst_indices[k].to_u64()
+                let tbuf = std.bytes.Bytes.new()
+                let tk: u64 = 0u64
+                let tlen = inst_tag_buckets[idx].len()
+                while tk < tlen {
+                    if tk > 0u64 { tbuf.push_byte(0u8) }
+                    tbuf.push_str(strs[inst_tag_buckets[idx][tk].to_u64()])
+                    tk = tk + 1u64
+                }
+                tp.push_u32_le(tbuf.len().to_u32())
+                if tbuf.len() > 0u64 { tp.push_bytes(tbuf.view_of()) }
+                k = k + 1u64
+            }
+            rw_push_chunk(mut out, "PROP", tp.view_of(), compress_mode)
+        }
+
+        // AttributesSerialize chunk (if any instance of this class has attributes)
+        let any_attrs = false
+        k = 0u64
+        while k < cnt {
+            let idx = classes[ci].inst_indices[k].to_u64()
+            if !inst_attr_buckets[idx].is_empty() { any_attrs = true; break }
+            k = k + 1u64
+        }
+        if any_attrs {
+            let ap = std.bytes.Bytes.with_capacity(32u64 + cnt * 32u64)
+            ap.push_u32_le(ci.to_u32())
+            ap.push_u32_le(19u32)
+            ap.push_str("AttributesSerialize")
+            ap.push_byte(0x01u8)
+            k = 0u64
+            while k < cnt {
+                let idx = classes[ci].inst_indices[k].to_u64()
+                let blob = rw_encode_attributes_blob(d, strs, attrs, inst_attr_buckets[idx])
+                ap.push_u32_le(blob.len().to_u32())
+                if !blob.is_empty() { ap.push_bytes(blob) }
+                k = k + 1u64
+            }
+            rw_push_chunk(mut out, "PROP", ap.view_of(), compress_mode)
+        }
+
+        ci = ci + 1u64
+    }
+
+    // Emit PRNT chunk
+    let prnt = std.bytes.Bytes.with_capacity(8u64 + inst_count * 8u64)
+    prnt.push_byte(0u8)
+    prnt.push_u32_le(inst_count.to_u32())
+    let child_deltas = Vec.with_capacity<u32>(inst_count)
+    let parent_deltas = Vec.with_capacity<u32>(inst_count)
+    let prev_c: i32 = 0i32
+    let prev_p: i32 = 0i32
+    ii = 0u64
+    while ii < inst_count {
+        let c = ii.to_i32()
+        let p = insts[ii].parent_idx
+        child_deltas.push(rw_zigzag_u32(c - prev_c))
+        parent_deltas.push(rw_zigzag_u32(p - prev_p))
+        prev_c = c
+        prev_p = p
+        ii = ii + 1u64
+    }
+    rw_push_interleaved_u32(mut prnt, child_deltas)
+    rw_push_interleaved_u32(mut prnt, parent_deltas)
+    rw_push_chunk(mut out, "PRNT", prnt.view_of(), compress_mode)
+
+    // Emit END\0 chunk
+    out.push_str("END")
+    out.push_byte(0u8)
+    out.push_u32_le(0u32)
+    out.push_u32_le(9u32)
+    out.push_u32_le(0u32)
+    out.push_str("</roblox>")
+
+    out.into_vec()
+}
+
+pub fn rbxl_serialize_binary(req: [u8]) -> Vec<u8> fails { std.Malformed } {
+    rbxl_serialize_binary_with_mode(req, RW_COMPRESS_ZSTD)?
+}

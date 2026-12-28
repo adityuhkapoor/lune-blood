@@ -233,6 +233,18 @@ priv fn dispatch_inner(op: u32, req: [u8], out_handle: u64) -> i32
         LuauBridge.outbuf_set(out_handle, proc_os_info_json())
         return 0i32
     }
+    if op == 46u32 {
+        let req_s = slice_to_str(req)
+        LuauBridge.mark_side_effect()
+        try {
+            let spec = proc_prepare_spawn_spec(req_s)?
+            LuauBridge.outbuf_set(out_handle, spec)
+            return 0i32
+        } catch {
+            std.json.Bad { .. } => { return set_err(out_handle, "Invalid process.create arguments") }
+            std.NotFound => { return set_err(out_handle, "Missing program in process.create") }
+        }
+    }
 
     // --- @lune/serde (60..79) ---
     if op == 60u32 {
@@ -554,7 +566,7 @@ priv fn dispatch_inner(op: u32, req: [u8], out_handle: u64) -> i32
         }
     }
 
-    // --- @lune/roblox binary deserializer (120..129) ---
+    // --- @lune/roblox binary deserializer / serializer (120..129) ---
     if op == 120u32 {
         try {
             let wire = rbxl_deserialize_binary(req)?
@@ -562,6 +574,15 @@ priv fn dispatch_inner(op: u32, req: [u8], out_handle: u64) -> i32
             return 0i32
         } catch {
             std.Malformed { at } => { return set_err(out_handle, "Invalid binary rbxl/rbxm data at byte ${at}") }
+        }
+    }
+    if op == 121u32 {
+        try {
+            let bin = rbxl_serialize_binary(req)?
+            LuauBridge.outbuf_set(out_handle, bin)
+            return 0i32
+        } catch {
+            std.Malformed { at } => { return set_err(out_handle, "Invalid RBXB wire data for binary serialize at byte ${at}") }
         }
     }
 

@@ -260,46 +260,9 @@ priv fn native_roblox_enabled() -> bool needs { std.sys.Env } {
     }
 }
 
-priv fn is_ident_byte(b: u8) -> bool {
-    (b >= 97u8 && b <= 122u8)
-        || (b >= 65u8 && b <= 90u8)
-        || (b >= 48u8 && b <= 57u8)
-        || b == 95u8
-}
-
-priv fn contains_unprefixed(src: str, needle: str) -> bool {
-    let n = src.len()
-    let m = needle.len()
-    if m == 0u64 || m > n { return false }
-    let from: u64 = 0u64
-    while from + m <= n {
-        let hit_opt: Option<u64> = try {
-            .Some(src.find_from(needle, from)?)
-        } catch {
-            std.NotFound => .None,
-        }
-        match hit_opt {
-            .Some(idx) => {
-                if idx == 0u64 || !is_ident_byte(src.byte(idx - 1u64)) {
-                    return true
-                }
-                from = idx + 1u64
-            }
-            .None => { return false }
-        }
-    }
-    false
-}
-
 pub fn source_needs_upstream_reason(src: str, allow_native_roblox: bool) -> Option<str> {
     if !allow_native_roblox && src.contains("@lune/roblox") {
         return .Some("@lune/roblox delegated to upstream lune via LUNE_BLOOD_UPSTREAM_ROBLOX=1")
-    }
-    if src.contains("process.create")
-        || src.contains("process[\"create\"]")
-        || src.contains("process['create']")
-    {
-        return .Some("process.create requires upstream lune")
     }
     if src.contains("net.serve")
         || src.contains("net[\"serve\"]")
@@ -312,16 +275,6 @@ pub fn source_needs_upstream_reason(src: str, allow_native_roblox: bool) -> Opti
         || src.contains("net['socket']")
     {
         return .Some("net.socket requires upstream lune")
-    }
-    if contains_unprefixed(src, "serializePlace") {
-        if !src.contains(".rbxlx") {
-            return .Some("binary roblox place serialization requires upstream lune")
-        }
-    }
-    if contains_unprefixed(src, "serializeModel")
-        && (src.contains(".rbxm\"") || src.contains(".rbxm'"))
-    {
-        return .Some("binary roblox model serialization requires upstream lune")
     }
     let reqs = extract_require_strings(src)
     for r in reqs {

@@ -44,6 +44,7 @@ CLI & Host Runtime (Pure Blood v0.0.24)
 ├── cache.blood            BLAKE3 content-addressed bytecode disk cache
 ├── fallback_ledger.blood  JSONL fallback ledger, rotation, and aggregation CLI
 ├── rbxl_binary.blood      Pure-Blood binary .rbxl/.rbxm deserializer (raw/ZSTD/LZ4)
+├── rbxl_writer.blood      Pure-Blood binary .rbxl/.rbxm serializer (raw/ZSTD/LZ4)
 ├── resolver.blood         require() resolver (.luaurc aliases, @self, relative, init.luau)
 ├── host_fs.blood        @lune/fs (std.sys.Fs)
 ├── host_process.blood   @lune/process (std.sys.Process, std.sys.Env)
@@ -69,7 +70,7 @@ Static Native Bridge (C++17 + upstream luau-lang/luau 0.751)
 | `lune-blood run / eval / batch / list / cache / fallback-stats` | Full | Supports `--no-jit`, `--no-cache`, `-j N`, `-- <args>`, `gaps` alias (`--json`, `--clear`) |
 | `require()` | Full | `@lune/*`, `@self/*`, `.luaurc` `@alias/*`, relative paths, `.luau`/`.lua`/`init.luau` |
 | `@lune/fs` | Full | `readFile`, `writeFile`, `readDir`, `writeDir`, `removeFile`, `removeDir`, `isFile`, `isDir`, `copy`, `move`, `metadata` |
-| `@lune/process` | Partial | `args`, `cwd`, `env`, `os`, `arch`, `endianness`, `exit`, `exec` with `cwd`, `env`, `shell`, `stdio.stdin` (string or buffer) and binary-safe default capture. The top-level `stdin` alias also works. |
+| `@lune/process` | Full | `args`, `cwd`, `env`, `os`, `arch`, `endianness`, `exit`, `exec` (binary-safe capture, `cwd`, `env`, `shell`, `stdio.stdin`), `create` (`stdin:write`/`close`, `stdout`/`stderr:read`/`readToEnd`, `status`, `kill`, `cwd`, `env`, `shell`, `stdio`) |
 | `@lune/serde` | Full | `json`, `toml`, `yaml` (basic), `gzip`, `zlib`, `zstd`, `md5`, `sha1`, `sha256`, `sha384`, `sha512`, `sha3-*`, `blake3`, `hmac` |
 | `@lune/luau` | Full | `compile`, `load` (`debugName`, `environment`, `injectGlobals`, `codegenEnabled`, opt/debug levels) |
 | `@lune/task` | Full | Cooperative coroutine scheduler: `spawn`, `defer`, `delay`, `wait`, `cancel` |
@@ -77,7 +78,7 @@ Static Native Bridge (C++17 + upstream luau-lang/luau 0.751)
 | `@lune/stdio` | Full | `write`, `ewrite`, `format`, `color`, `style`, `prompt` |
 | `@lune/regex` | Full | `new`, `isMatch`, `find`, `captures`, `replace`, `replaceAll` |
 | `@lune/net` | Partial | `request`, `jsonEncode`, `jsonDecode`, `urlEncode`, `urlDecode` (`serve` / WebSockets planned) |
-| `@lune/roblox` | Partial | `Vector2`, `Vector3`, `CFrame`, `Color3`, `UDim`, `UDim2`, `Enum`, `Instance` (default properties, `CFrame`/`Position` sync, `FindFirstAncestor*`, `GetPropertyChangedSignal`, `GetService`), `NumberRange`, `NumberSequence`, `ColorSequence`, `Font`, `Rect`, `Ray`, `Region3`, `BrickColor`, `PhysicalProperties`, `RaycastParams`, `implementMethod`, `implementProperty`, `typeof`, `getReflectionDatabase`, native binary `.rbxl`/`.rbxm` `deserialize*` (raw/ZSTD/LZ4), XML `.rbxlx`/`.rbxmx` `serialize*`/`deserialize*` (binary `serialize*` planned) |
+| `@lune/roblox` | Full | `Vector2`, `Vector3`, `CFrame`, `Color3`, `UDim`, `UDim2`, `Enum`, `Instance` (default properties, `CFrame`/`Position` sync, `FindFirstAncestor*`, `GetPropertyChangedSignal`, `GetService`), `NumberRange`, `NumberSequence`, `ColorSequence`, `Font`, `Rect`, `Ray`, `Region3`, `BrickColor`, `PhysicalProperties`, `RaycastParams`, `implementMethod`, `implementProperty`, `typeof`, `getReflectionDatabase`, native binary `.rbxl`/`.rbxm` `serialize*`/`deserialize*` (raw/ZSTD/LZ4), XML `.rbxlx`/`.rbxmx` `serialize*`/`deserialize*` |
 
 ---
 
@@ -112,7 +113,7 @@ Installs `lune-blood` to `~/.local/bin/lune-blood` (override via `INSTALL_DIR=..
 When invoked as a drop-in replacement for `lune`, `lune-blood` guarantees deterministic compatibility by transparently calling POSIX `execv` into the upstream `lune` binary (discovered via `LUNE_BLOOD_REAL_BIN`, sibling `lune.real`, or `PATH` with self-recursion protection) whenever:
 - `LUNE_BLOOD_PASSTHROUGH=1` is set in the environment,
 - An upstream-only subcommand (`setup`, `build`, `repl`) is invoked, or
-- A script invokes an API not yet implemented natively (`net.serve`, `net.socket`, `process.create`, binary `.rbxl`/`.rbxm` serialization, or unknown `@lune/*` modules).
+- A script invokes an API not yet implemented natively (`net.serve`, `net.socket`, or unknown `@lune/*` modules).
 
 ### Usage
 ```sh
@@ -156,8 +157,11 @@ blood test
 # Exercise the native modules, @lune/roblox, and require resolution
 ./build/lune-blood run tests/luau/test_all.luau
 
-# Exercise end-to-end binary .rbxl/.rbxm deserialization and Instance parity
+# Exercise end-to-end binary .rbxl/.rbxm serialize/deserialize and Instance parity
 ./build/lune-blood run tests/luau/test_rbxl_binary.luau
+
+# Exercise native process.create child streams, status, kill, and options
+./build/lune-blood run tests/luau/test_process_create.luau
 
 # Exercise simultaneous binary streams and early exits with POSIX tools
 ./build/lune-blood run tests/luau/test_process_streams.luau
