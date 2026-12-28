@@ -45,75 +45,64 @@ pub fn proc_env_get(key: str) -> Option<str> needs { std.sys.Env } {
     std.sys.Env.var(key)
 }
 
-priv fn json_escape_into(mut out: std.bytes.Bytes, s: str) {
-    out.push_byte('"')
-    let b: [u8] = s
-    let i: u64 = 0u64
-    while i < b.len() {
-        let c = b[i]
-        if c == '"' {
-            out.push_str("\\\"")
-        } else if c == '\\' {
-            out.push_str("\\\\")
-        } else if c == '\n' {
-            out.push_str("\\n")
-        } else if c == '\r' {
-            out.push_str("\\r")
-        } else if c == '\t' {
-            out.push_str("\\t")
-        } else if c < 32u8 {
-            out.push_str("\\u00")
-            out.push_byte(std.enc.hex_digit_lower((c >> 4u8).to_u64()))
-            out.push_byte(std.enc.hex_digit_lower((c & 15u8).to_u64()))
-        } else {
-            out.push_byte(c)
+// PipeChild drains the other stream while waiting on one, including during
+// write_all. Extract both streams before close() would decode them as UTF-8.
+priv fn exec_input(cmd: std.sys.Command, input: [u8]) -> std.sys.BytesOutput
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let child = std.sys.spawn_stdin(cmd)?
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    try {
+        try {
+            child.write_all(input)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                // A filter may legitimately finish before consuming all input.
+                if !(kind is .BrokenPipe) { fail std.sys.io(kind, path) }
+            }
         }
-        i = i + 1u64
+        child.close_stdin()
+        while child.read_some(mut stdout)? > 0u64 {
+            if stdout.len() > std.sys.MAX_CAPTURE_BYTES {
+                fail std.sys.io(.Other { code: std.os.EFBIG }, cmd.program)
+            }
+        }
+        while child.read_stderr_some(mut stderr)? > 0u64 {
+            if stderr.len() > std.sys.MAX_CAPTURE_BYTES {
+                fail std.sys.io(.Other { code: std.os.EFBIG }, cmd.program)
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            child.abort()
+            fail std.sys.io(kind, path)
+        }
     }
-    out.push_byte('"')
+    let status = child.close_exit()?
+    std.sys.BytesOutput { status, stdout: stdout.into_vec(), stderr: stderr.into_vec() }
 }
 
-// Execute a child process specified by a JSON payload:
-// { "program": "...", "args": [...], "cwd": "...", "shell": "...", "stdin": "...", "env": {"K":"V"} }
-pub fn proc_exec_json(req_json: str) -> str
+// Only the command metadata is JSON. Binary input and output never pass
+// through text conversion, even if a stream contains NUL or invalid UTF-8.
+pub fn proc_exec(req_json: str, has_input: bool, input: [u8]) -> Vec<u8>
     needs { std.sys.Process, std.sys.Env }
     fails { std.json.Bad, std.sys.IoError, std.NotFound }
 {
     let root = std.json.Value.parse(req_json)?
     let program = root.get("program")?.as_str() ?? ""
     let args = Vec.new<str>()
-    try {
-        let arr = root.get("args")?
-        let n = arr.len()
-        let i: u64 = 0u64
-        while i < n {
-            match arr.at(i)?.as_str() {
-                .Some(a) => args.push(move a),
-                .None => {}
-            }
+    let list = root.get("args") ?? std.json.Value.Null
+    if list is .List { items } {
+        let i = 0u64
+        while i < items.len() {
+            if items[i].as_str() is .Some(arg) { args.push(move arg) }
             i = i + 1u64
         }
-    } catch {
-        std.NotFound => {}
     }
-
-    let shell_str: str = try {
-        root.get("shell")?.as_str() ?? ""
-    } catch {
-        std.NotFound => "",
-    }
-
-    let cwd_str: str = try {
-        root.get("cwd")?.as_str() ?? ""
-    } catch {
-        std.NotFound => "",
-    }
-
-    let stdin_opt: Option<str> = try {
-        root.get("stdin")?.as_str()
-    } catch {
-        std.NotFound => .None,
-    }
+    let shell_str = (root.get("shell") ?? std.json.Value.Null).as_str() ?? ""
+    let cwd_str = (root.get("cwd") ?? std.json.Value.Null).as_str() ?? ""
 
     let cmd = if !shell_str.is_empty() {
         let shell_bin = if shell_str == "true" {
@@ -149,74 +138,46 @@ pub fn proc_exec_json(req_json: str) -> str
     }
 
     // Optional env overrides merged with current environment
-    try {
-        let env_obj = root.get("env")?
-        if env_obj.is_object() {
-            let merged = Map.new<str, str>()
-            let cur = std.sys.Env.vars()
-            for pair in move cur {
-                let (k, v) = pair
-                merged.insert(move k, move v)
-            }
-            match env_obj {
-                std.json.Value.Object { keys, values } => {
-                    let i: u64 = 0u64
-                    while i < keys.len() {
-                        match values[i].as_str() {
-                            .Some(val) => {
-                                let k = keys[i].clone()
-                                merged.insert(move k, move val)
-                            }
-                            .None => {}
-                        }
-                        i = i + 1u64
-                    }
-                }
-                _ => {}
-            }
-            let env_vec = Vec.with_capacity<str>(merged.len())
-            merged.for_each(|k, v| {
-                env_vec.push("${k}=${v}")
-            })
-            cmd.env = .Some(move env_vec)
+    let env_obj = root.get("env") ?? std.json.Value.Null
+    if env_obj is .Object { keys, values } {
+        let merged = Map.new<str, str>()
+        let cur = std.sys.Env.vars()
+        for pair in move cur {
+            let (k, v) = pair
+            merged.insert(move k, move v)
         }
-    } catch {
-        std.NotFound => {}
-    }
-
-    let output = match stdin_opt {
-        .Some(stdin_data) => {
-            let child = std.sys.spawn_stdin(cmd)?
-            if !stdin_data.is_empty() {
-                try {
-                    child.write_all(stdin_data)?
-                } catch {
-                    std.sys.IoError { .. } => {}
-                }
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if values[i].as_str() is .Some(val) {
+                let key = keys[i].clone()
+                merged.insert(move key, move val)
             }
-            child.close_stdin()
-            child.close()?
+            i = i + 1u64
         }
-        .None => std.sys.Process.run_status(cmd)?,
+        let env_vec = Vec.with_capacity<str>(merged.len())
+        merged.for_each(|k, v| {
+            env_vec.push("${k}=${v}")
+        })
+        cmd.env = .Some(move env_vec)
     }
 
-    let code: i64 = match output.status {
-        std.sys.Exit.Code { code } => code.to_i64(),
-        std.sys.Exit.Signal { number } => 128i64 + number.to_i64(),
-        std.sys.Exit.Unknown => -1i64,
+    let output = if has_input {
+        exec_input(cmd, input)?
+    } else {
+        std.sys.run_bytes(cmd, 0u64)?
     }
-    let ok = code == 0i64
-    let ok_s = if ok { "true" } else { "false" }
-
-    let out = std.bytes.Bytes.with_capacity(output.stdout.len() + output.stderr.len() + 64u64)
-    out.push_str("{\"ok\":${ok_s},\"code\":${code},\"stdout\":")
-    json_escape_into(mut out, output.stdout)
-    out.push_str(",\"stderr\":")
-    json_escape_into(mut out, output.stderr)
-    out.push_byte('}')
-    try {
-        out.to_str()?
-    } catch {
-        std.Malformed { .. } => "{\"ok\":false,\"code\":-1,\"stdout\":\"\",\"stderr\":\"invalid utf8\"}"
+    if output.truncated {
+        fail std.sys.io(.Other { code: std.os.EFBIG }, cmd.program)
     }
+    let code = match output.status {
+        std.sys.Exit.Code { code } => code.to_u32(),
+        std.sys.Exit.Signal { number } => 128u32 + number.to_u32(),
+        std.sys.Exit.Unknown => 0xffffffffu32,
+    }
+    let out = std.bytes.Bytes.with_capacity(8u64 + output.stdout.len() + output.stderr.len())
+    out.push_u32_le(code)
+    out.push_u32_le(output.stdout.len().to_u32())
+    out.push_bytes(output.stdout)
+    out.push_bytes(output.stderr)
+    out.into_vec()
 }

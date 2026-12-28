@@ -67,7 +67,7 @@ Static Native Bridge (C++17 + upstream luau-lang/luau 0.751)
 | `lune-blood run / eval / batch / list / cache` | Full | Supports `--no-jit`, `--no-cache`, `-j N`, `-- <args>` |
 | `require()` | Full | `@lune/*`, `@self/*`, `.luaurc` `@alias/*`, relative paths, `.luau`/`.lua`/`init.luau` |
 | `@lune/fs` | Full | `readFile`, `writeFile`, `readDir`, `writeDir`, `removeFile`, `removeDir`, `isFile`, `isDir`, `copy`, `move`, `metadata` |
-| `@lune/process` | Full | `args`, `cwd`, `env`, `os`, `arch`, `endianness`, `exit`, `exec` (with `cwd`, `env`, `shell`, `stdin`) |
+| `@lune/process` | Partial | `args`, `cwd`, `env`, `os`, `arch`, `endianness`, `exit`, `exec` with `cwd`, `env`, `shell`, `stdio.stdin` (string or buffer) and binary-safe default capture. The top-level `stdin` alias also works. |
 | `@lune/serde` | Full | `json`, `toml`, `yaml` (basic), `gzip`, `zlib`, `zstd`, `md5`, `sha1`, `sha256`, `sha384`, `sha512`, `sha3-*`, `blake3`, `hmac` |
 | `@lune/luau` | Full | `compile`, `load` (`debugName`, `environment`, `injectGlobals`, `codegenEnabled`, opt/debug levels) |
 | `@lune/task` | Full | Cooperative coroutine scheduler: `spawn`, `defer`, `delay`, `wait`, `cancel` |
@@ -146,6 +146,9 @@ blood test
 # Exercise the native modules and require resolution. The suite imports
 # @lune/roblox, which otherwise routes the whole script to upstream Lune.
 LUNE_BLOOD_NATIVE_ROBLOX=1 ./build/lune-blood run tests/luau/test_all.luau
+
+# Exercise simultaneous binary streams and early exits with POSIX tools
+./build/lune-blood run tests/luau/test_process_streams.luau
 
 # Run head-to-head benchmarks against stock lune
 ./scripts/bench.sh

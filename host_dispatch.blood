@@ -210,15 +210,22 @@ priv fn dispatch_inner(op: u32, req: [u8], out_handle: u64) -> i32
         }
     }
     if op == 44u32 {
-        let req_s = slice_to_str(req)
+        let input_off = 5u64 + read_u32_le(req, 0u64)
+        if input_off > req.len() { return set_err(out_handle, "truncated process.exec request") }
+        let req_s = slice_to_str(req[5..input_off])
         LuauBridge.mark_side_effect()
         try {
-            let resp = proc_exec_json(req_s)?
+            let resp = proc_exec(req_s, req[4] != 0u8, req[input_off..req.len()])?
             LuauBridge.outbuf_set(out_handle, resp)
             return 0i32
         } catch {
             std.json.Bad { .. } => { return set_err(out_handle, "Invalid process.exec arguments") }
-            std.sys.IoError { .. } => { return set_err(out_handle, "Failed to spawn process") }
+            std.sys.IoError { kind, .. } => {
+                if kind is .Other { code } {
+                    if code == std.os.EFBIG { return set_err(out_handle, "process.exec stream exceeds capture limit") }
+                }
+                return set_err(out_handle, "Failed to spawn process")
+            }
             std.NotFound => { return set_err(out_handle, "Missing program in process.exec") }
         }
     }

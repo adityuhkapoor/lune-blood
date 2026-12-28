@@ -731,15 +731,6 @@ static int l_process_exec(lua_State* L) {
         }
         lua_pop(L, 1);
 
-        lua_getfield(L, 3, "stdin");
-        if (lua_isstring(L, -1)) {
-            size_t l = 0;
-            const char* s = lua_tolstring(L, -1, &l);
-            req.append(",\"stdin\":");
-            json_append_escaped(req, s, l);
-        }
-        lua_pop(L, 1);
-
         lua_getfield(L, 3, "env");
         if (lua_istable(L, -1)) {
             std::string env_json, err;
@@ -752,14 +743,58 @@ static int l_process_exec(lua_State* L) {
     }
 
     req.push_back('}');
+    if (req.size() > UINT32_MAX) luaL_error(L, "process.exec metadata too long");
+    std::string packet;
+    append_u32_le(packet, static_cast<uint32_t>(req.size()));
+    packet.push_back(0);
+    packet.append(req);
+
+    if (lua_istable(L, 3)) {
+        // Prefer Lune's stdio.stdin and keep the original top-level alias.
+        lua_getfield(L, 3, "stdio");
+        if (lua_istable(L, -1)) {
+            lua_getfield(L, -1, "stdin");
+            lua_remove(L, -2);
+        } else {
+            lua_pop(L, 1);
+            lua_pushnil(L);
+        }
+        if (lua_isnil(L, -1)) {
+            lua_pop(L, 1);
+            lua_getfield(L, 3, "stdin");
+        }
+        if (!lua_isnil(L, -1)) {
+            size_t len = 0;
+            const char* input;
+            if (lua_isbuffer(L, -1)) {
+                input = static_cast<const char*>(lua_tobuffer(L, -1, &len));
+            } else {
+                input = luaL_checklstring(L, -1, &len);
+            }
+            packet[4] = 1;
+            if (len != 0) packet.append(input, len);
+        }
+        lua_pop(L, 1);
+    }
+
     std::string out;
-    if (host_call_str(LB_OP_PROC_EXEC, req, out) != 0) {
+    if (host_call_str(LB_OP_PROC_EXEC, packet, out) != 0) {
         luaL_error(L, "%s", out.c_str());
     }
-    std::string err;
-    if (!json_to_lua(L, out.data(), out.size(), err)) {
-        luaL_error(L, "process.exec decode error: %s", err.c_str());
+    const uint32_t code = read_u32_le(out, 0);
+    const size_t stdout_len = read_u32_le(out, 4);
+    if (out.size() < 8 || stdout_len > out.size() - 8) {
+        luaL_error(L, "truncated process.exec result");
     }
+    lua_createtable(L, 0, 4);
+    lua_pushboolean(L, code == 0);
+    lua_setfield(L, -2, "ok");
+    lua_pushinteger(L, code == UINT32_MAX ? -1 : static_cast<int>(code));
+    lua_setfield(L, -2, "code");
+    lua_pushlstring(L, out.data() + 8, stdout_len);
+    lua_setfield(L, -2, "stdout");
+    lua_pushlstring(L, out.data() + 8 + stdout_len, out.size() - 8 - stdout_len);
+    lua_setfield(L, -2, "stderr");
     return 1;
 }
 

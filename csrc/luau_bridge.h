@@ -117,7 +117,7 @@ enum LbHostOp {
     LB_OP_PROC_ENV_ALL        = 41,  // req: empty -> resp: packed [klen:u32, k, vlen:u32, v]...
     LB_OP_PROC_ENV_GET        = 42,  // req: key -> resp: value (rc=1 if not found)
     LB_OP_PROC_ENV_SET        = 43,  // req: [klen:u32, k, vlen:u32, v]
-    LB_OP_PROC_EXEC           = 44,  // req: json {program, args, cwd, env, shell, stdin} -> resp: json {ok, code, stdout, stderr}
+    LB_OP_PROC_EXEC           = 44,  // [json_len:u32, has_stdin:u8, json, stdin] -> [code:u32, stdout_len:u32, stdout, stderr]
     LB_OP_PROC_OS_INFO        = 45,  // req: empty -> resp: json {os, arch, endianness}
 
     // @lune/serde (60..79)
