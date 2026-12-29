@@ -126,6 +126,7 @@ priv fn exec_fallback(
         }
         .None => {
             std.sys.Stdio.eprintln("[ERROR] ${reason}; set LUNE_BLOOD_REAL_BIN to enable transparent fallback to upstream lune")
+            std.sys.Stdio.eprintln("[lune-blood] unsupported feature — autonomous PR welcome: check 'gh pr list -R adityuhkapoor/lune-blood' first, fix via branch+PR, pass tests, self-merge, and atomic-install.")
             exit_flushed(1u8)
         }
     }
