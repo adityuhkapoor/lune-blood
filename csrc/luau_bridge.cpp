@@ -4562,24 +4562,28 @@ static int l_warn(lua_State* L) {
     return 0;
 }
 
-static bool is_roblox_userdata_type(const char* t, size_t len) {
-    switch (len) {
-        case 3: return memcmp(t, "Ray", 3) == 0;
-        case 4: return memcmp(t, "UDim", 4) == 0 || memcmp(t, "Font", 4) == 0 || memcmp(t, "Rect", 4) == 0 || memcmp(t, "Enum", 4) == 0;
-        case 5: return memcmp(t, "UDim2", 5) == 0 || memcmp(t, "Enums", 5) == 0;
-        case 6: return memcmp(t, "CFrame", 6) == 0 || memcmp(t, "Color3", 6) == 0;
-        case 7: return memcmp(t, "Vector2", 7) == 0 || memcmp(t, "Vector3", 7) == 0 || memcmp(t, "Region3", 7) == 0;
-        case 8: return memcmp(t, "Instance", 8) == 0 || memcmp(t, "EnumItem", 8) == 0;
-        case 10: return memcmp(t, "BrickColor", 10) == 0;
-        case 11: return memcmp(t, "NumberRange", 11) == 0;
-        case 12: return memcmp(t, "Vector2int16", 12) == 0 || memcmp(t, "Vector3int16", 12) == 0;
-        case 13: return memcmp(t, "ColorSequence", 13) == 0 || memcmp(t, "RaycastParams", 13) == 0;
-        case 14: return memcmp(t, "NumberSequence", 14) == 0;
-        case 18: return memcmp(t, "PhysicalProperties", 18) == 0;
-        case 21: return memcmp(t, "ColorSequenceKeypoint", 21) == 0;
-        case 22: return memcmp(t, "NumberSequenceKeypoint", 22) == 0;
-        default: return false;
+static const char kRobloxMtSetKey = 0;
+
+int lb_register_roblox_mt_lua(lua_State* L) {
+    luaL_checktype(L, 1, LUA_TTABLE);
+    lua_pushlightuserdata(L, const_cast<char*>(&kRobloxMtSetKey));
+    lua_rawget(L, LUA_REGISTRYINDEX);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        lua_newtable(L);
+        lua_newtable(L);
+        lua_pushliteral(L, "k");
+        lua_setfield(L, -2, "__mode");
+        lua_setmetatable(L, -2);
+        lua_pushlightuserdata(L, const_cast<char*>(&kRobloxMtSetKey));
+        lua_pushvalue(L, -2);
+        lua_rawset(L, LUA_REGISTRYINDEX);
     }
+    lua_pushvalue(L, 1);
+    lua_pushboolean(L, 1);
+    lua_rawset(L, -3);
+    lua_pop(L, 1);
+    return 0;
 }
 
 int lb_rawtype_lua(lua_State* L) {
@@ -4591,17 +4595,21 @@ int lb_rawtype_lua(lua_State* L) {
 static int l_type(lua_State* L) {
     luaL_checkany(L, 1);
     if (lua_type(L, 1) == LUA_TTABLE && lua_getmetatable(L, 1)) {
-        lua_getfield(L, -1, "__type");
-        if (lua_isstring(L, -1)) {
-            size_t len = 0;
-            const char* tn = lua_tolstring(L, -1, &len);
-            if (is_roblox_userdata_type(tn, len)) {
-                lua_pop(L, 2);
+        lua_pushlightuserdata(L, const_cast<char*>(&kRobloxMtSetKey));
+        lua_rawget(L, LUA_REGISTRYINDEX);
+        if (lua_istable(L, -1)) {
+            lua_pushvalue(L, -2); // metatable
+            lua_rawget(L, -2);
+            bool is_rbx = lua_toboolean(L, -1) != 0;
+            lua_pop(L, 3); // bool, set, mt
+            if (is_rbx) {
                 lua_pushliteral(L, "userdata");
                 return 1;
             }
+            lua_pushliteral(L, "table");
+            return 1;
         }
-        lua_pop(L, 2);
+        lua_pop(L, 2); // nil, mt
     }
     lua_pushstring(L, luaL_typename(L, 1));
     return 1;
@@ -5767,6 +5775,15 @@ int lb_rbxlx_deserialize_lua(lua_State* L) {
             lua_pushlstring(L, cls.data(), cls.size());
             lua_call(L, 1, 1);
             int inst_abs = lua_gettop(L);
+            if (cls == "Part") {
+                // Roblox XML omits Part.shape when it equals the default Block (1).
+                lua_pushliteral(L, "_props");
+                lua_rawget(L, inst_abs);
+                lua_pushinteger(L, 1);
+                lua_setfield(L, -2, "shape");
+                lua_pop(L, 1);
+                xml_set_wire_type(L, inst_abs, "shape", RBXB_ENUM);
+            }
             if (!ref.empty()) {
                 lua_pushvalue(L, inst_abs);
                 lua_setfield(L, ref_map_idx, ref.c_str());
@@ -5992,6 +6009,20 @@ int lb_rbxlx_deserialize_lua(lua_State* L) {
             lua_pushnumber(L, xml_child_num(body_ptr, body_len, "R21"));
             lua_pushnumber(L, xml_child_num(body_ptr, body_len, "R22", 1.0));
             lua_call(L, 12, 1);
+            has_val = true;
+        } else if (tname == "ContentId") {
+            std::string uri;
+            if (xml_child_text(body_ptr, body_len, "url", uri) || xml_child_text(body_ptr, body_len, "uri", uri)) {
+                lua_pushlstring(L, uri.data(), uri.size());
+            } else if (xml_child_text(body_ptr, body_len, "null", uri)) {
+                lua_pushliteral(L, "");
+            } else {
+                std::string raw = xml_decode_entities(body_ptr, body_len);
+                size_t s = 0, e = raw.size();
+                while (s < e && isspace(static_cast<unsigned char>(raw[s]))) s++;
+                while (e > s && isspace(static_cast<unsigned char>(raw[e - 1]))) e--;
+                lua_pushlstring(L, raw.data() + s, e - s);
+            }
             has_val = true;
         } else if (tname == "Content") {
             std::string uri;

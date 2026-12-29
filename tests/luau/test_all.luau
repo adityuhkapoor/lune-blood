@@ -367,6 +367,10 @@ do
 	check(type(roblox.Enum.Material.Plastic) == "userdata", "type(EnumItem) == userdata")
 	local custom = setmetatable({}, { __type = "CustomThing" })
 	check(type(custom) == "table" and typeof(custom) == "CustomThing", "custom __type table stays type=table")
+	local mockColor = setmetatable({ R = 1, G = 0, B = 0 }, { __type = "Color3" })
+	local mockVec = setmetatable({ X = 1, Y = 2, Z = 3 }, { __type = "Vector3" })
+	check(type(mockColor) == "table" and type(mockVec) == "table", "user mock tables with Roblox __type stay type=table")
+	check(roblox.Enum.PartType.Block.Value == 1 and roblox.Enum.PartType.Ball.Value == 0, "Enum.PartType values match Roblox")
 end
 
 -- XML .rbxlx deserialization parity (Color3, Color3uint8, Vector3 size, CoordinateFrame, token, float wireType, Content, BinaryString tags/attrs, self-closing Item)
@@ -395,6 +399,13 @@ do
 <Content name="MeshContent"><uri>rbxassetid://123</uri></Content>
 <Content name="TextureContent"><null></null></Content>
 </Properties></Item>
+<Item class="Part" referent="P2"><Properties>
+<string name="Name">DefaultShape</string>
+</Properties></Item>
+<Item class="SurfaceAppearance" referent="SA1"><Properties>
+<string name="Name">Coat</string>
+<ContentId name="TexturePack"><url>rbxassetid://456</url></ContentId>
+</Properties></Item>
 </Item>
 </roblox>]]
 	local dm = roblox.deserializePlace(xml)
@@ -412,6 +423,10 @@ do
 	check(after ~= nil and after.Parent == ws, "xml self-closing Item pops stack")
 	local mp = ws:FindFirstChild("Mesh")
 	check(mp ~= nil and mp.MeshContent == "rbxassetid://123" and mp.TextureContent == "", "xml Content uri and null")
+	local ds = ws:FindFirstChild("DefaultShape")
+	check(ds ~= nil and rawget(ds, "_props").shape == 1, "xml Part defaults omitted shape to Block (1)")
+	local sa = ws:FindFirstChild("Coat")
+	check(sa ~= nil and sa.TexturePack == "rbxassetid://456", "xml ContentId TexturePack")
 end
 
 print(string.format("lune-blood integration tests: %d passed, %d failed", passed, failed))

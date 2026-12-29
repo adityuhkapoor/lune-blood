@@ -10,7 +10,7 @@
 // with native-speed Luau CodeGen JIT compilation (so Vector3/CFrame/Instance
 // math & methods compile straight to native ARM64/x86-64 machine code!).
 static const char* kRobloxModuleSource = R"LUAU(
-local _deserializeBinary, _serializeBinary, _deserializeXml, _rawtype = ...
+local _deserializeBinary, _serializeBinary, _deserializeXml, _rawtype, _registerMt = ...
 local roblox = {}
 
 -- ---------------------------------------------------------------------------
@@ -781,8 +781,30 @@ roblox.BrickColor = {
 	new = function(val)
 		return setmetatable({ Name = tostring(val), Number = tonumber(val) or 194, Color = newColor3(0.64, 0.64, 0.65) }, BrickColorMT)
 	end,
-	White = function() return roblox.BrickColor.new("White") end,
-	Black = function() return roblox.BrickColor.new("Black") end,
+	White = function() if _registerMt then
+	for _, mt in ipairs({
+		Vector2MT, Vector3MT, CFrameMT, Color3MT,
+		UDimMT, UDim2MT, NumberRangeMT, NSKMT, NSMT, CSKMT, CSMT,
+		FontMT, RectMT, RayMT, Region3MT, BrickColorMT, PhysPropsMT, RaycastParamsMT,
+		EnumItemMT, EnumTypeMT, EnumsMT, InstanceMT,
+	}) do
+		_registerMt(mt)
+	end
+end
+
+return roblox.BrickColor.new("White") end,
+	Black = function() if _registerMt then
+	for _, mt in ipairs({
+		Vector2MT, Vector3MT, CFrameMT, Color3MT,
+		UDimMT, UDim2MT, NumberRangeMT, NSKMT, NSMT, CSKMT, CSMT,
+		FontMT, RectMT, RayMT, Region3MT, BrickColorMT, PhysPropsMT, RaycastParamsMT,
+		EnumItemMT, EnumTypeMT, EnumsMT, InstanceMT,
+	}) do
+		_registerMt(mt)
+	end
+end
+
+return roblox.BrickColor.new("Black") end,
 }
 
 local PhysPropsMT = { __type = "PhysicalProperties" }
@@ -837,7 +859,7 @@ local EnumTypeMT = {
 	end,
 	__tostring = function(self) return "Enum." .. self.Name end,
 }
-roblox.Enum = setmetatable({}, {
+local EnumsMT = {
 	__type = "Enums",
 	__index = function(_, enumName)
 		if enumName == "GetEnums" then
@@ -854,7 +876,8 @@ roblox.Enum = setmetatable({}, {
 		end
 		return e
 	end,
-})
+}
+roblox.Enum = setmetatable({}, EnumsMT)
 
 -- Serialized enums use assigned IDs, independent of the order in which
 -- names are accessed. Index the same objects in both directions.
@@ -882,6 +905,10 @@ do
 		local item = material[name]
 		item.Value = id
 		materialById[id] = item
+	end
+	local partType = roblox.Enum.PartType
+	for name, id in pairs({ Ball = 0, Block = 1, Cylinder = 2, Wedge = 3, CornerWedge = 4 }) do
+		partType[name].Value = id
 	end
 end
 
@@ -1585,6 +1612,17 @@ function roblox.deserializePlace(contents: string)
 	return dm
 end
 
+if _registerMt then
+	for _, mt in ipairs({
+		Vector2MT, Vector3MT, CFrameMT, Color3MT,
+		UDimMT, UDim2MT, NumberRangeMT, NSKMT, NSMT, CSKMT, CSMT,
+		FontMT, RectMT, RayMT, Region3MT, BrickColorMT, PhysPropsMT, RaycastParamsMT,
+		EnumItemMT, EnumTypeMT, EnumsMT, InstanceMT,
+	}) do
+		_registerMt(mt)
+	end
+end
+
 return roblox
 )LUAU";
 
@@ -1609,6 +1647,7 @@ int lb_open_roblox(lua_State* L) {
     lua_pushcfunction(L, lb_rbxl_serialize_lua, "__lb_rbxl_serialize");
     lua_pushcfunction(L, lb_rbxlx_deserialize_lua, "__lb_rbxlx_deserialize");
     lua_pushcfunction(L, lb_rawtype_lua, "__lb_rawtype");
-    lua_call(L, 4, 1);
+    lua_pushcfunction(L, lb_register_roblox_mt_lua, "__lb_register_roblox_mt");
+    lua_call(L, 5, 1);
     return 1;
 }

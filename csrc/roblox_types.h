@@ -18,4 +18,8 @@ int lb_rbxl_serialize_lua(lua_State* L);
 // C function returning the underlying Luau primitive type (bypassing Roblox userdata override).
 int lb_rawtype_lua(lua_State* L);
 
+// C function registering a @lune/roblox metatable so global type(v) returns "userdata"
+// only for real @lune/roblox objects and never for user/mock tables with __type.
+int lb_register_roblox_mt_lua(lua_State* L);
+
 #endif // LUNE_BLOOD_ROBLOX_TYPES_H
