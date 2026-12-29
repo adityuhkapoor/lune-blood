@@ -993,6 +993,8 @@ static int l_fs_copy_or_move(lua_State* L, uint32_t op) {
 static int l_fs_copy(lua_State* L) { return l_fs_copy_or_move(L, LB_OP_FS_COPY); }
 static int l_fs_move(lua_State* L) { return l_fs_copy_or_move(L, LB_OP_FS_MOVE); }
 
+static void push_datetime_obj(lua_State* L, double unix_sec);
+
 static int l_fs_metadata(lua_State* L) {
     size_t len = 0;
     const char* p = luaL_checklstring(L, 1, &len);
@@ -1001,6 +1003,20 @@ static int l_fs_metadata(lua_State* L) {
     std::string err;
     if (!json_to_lua(L, out.data(), out.size(), err)) {
         luaL_error(L, "fs.metadata error: %s", err.c_str());
+    }
+    if (lua_istable(L, -1)) {
+        static const char* kTimeFields[] = {"modifiedAt", "createdAt", "accessedAt"};
+        for (const char* field : kTimeFields) {
+            lua_getfield(L, -1, field);
+            if (lua_isnumber(L, -1)) {
+                double ms = lua_tonumber(L, -1);
+                lua_pop(L, 1);
+                push_datetime_obj(L, ms / 1000.0);
+                lua_setfield(L, -2, field);
+            } else {
+                lua_pop(L, 1);
+            }
+        }
     }
     return 1;
 }
@@ -2295,6 +2311,13 @@ static int open_lune_stdio(lua_State* L) {
 static const char* kDateTimeMT = "lune.DateTime";
 
 static double dt_get_unix(lua_State* L, int idx) {
+    lua_getfield(L, idx, "unixTimestampMillis");
+    if (lua_isnumber(L, -1)) {
+        double ms = lua_tonumber(L, -1);
+        lua_pop(L, 1);
+        return ms / 1000.0;
+    }
+    lua_pop(L, 1);
     lua_getfield(L, idx, "unixTimestamp");
     double v = lua_tonumber(L, -1);
     lua_pop(L, 1);
@@ -2354,7 +2377,7 @@ static int l_dt_le(lua_State* L) { lua_pushboolean(L, dt_get_unix(L, 1) <= dt_ge
 
 static void push_datetime_obj(lua_State* L, double unix_sec) {
     lua_newtable(L);
-    lua_pushnumber(L, unix_sec);
+    lua_pushnumber(L, std::floor(unix_sec));
     lua_setfield(L, -2, "unixTimestamp");
     lua_pushnumber(L, std::floor(unix_sec * 1000.0 + 0.5));
     lua_setfield(L, -2, "unixTimestampMillis");
