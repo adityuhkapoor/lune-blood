@@ -485,8 +485,8 @@ static int l_trigger_fallback(lua_State* L) {
 
 static const char* const kDisabledBuiltins[] = { "typeof", "type", nullptr };
 
-static std::string compile_with_cache(RuntimeCtx* ctx, const char* src, size_t len, int opt, int dbg, int cov) {
-    bool can_cache = ctx && ctx->cache_enabled && cov == 0;
+static std::string compile_with_cache(RuntimeCtx* ctx, const char* src, size_t len, int opt, int dbg, int cov, int type_info = 1) {
+    bool can_cache = ctx && ctx->cache_enabled && cov == 0 && type_info == 1;
     if (can_cache) {
         std::string req;
         req.reserve(2 + len);
@@ -501,7 +501,7 @@ static std::string compile_with_cache(RuntimeCtx* ctx, const char* src, size_t l
     lua_CompileOptions opts = {};
     opts.optimizationLevel = opt;
     opts.debugLevel = dbg;
-    opts.typeInfoLevel = 1;
+    opts.typeInfoLevel = type_info;
     opts.coverageLevel = cov;
     opts.disabledBuiltins = kDisabledBuiltins;
     size_t out_len = 0;
@@ -2166,7 +2166,7 @@ static int open_lune_serde(lua_State* L) {
 static int l_luau_compile(lua_State* L) {
     size_t len = 0;
     const char* src = luaL_checklstring(L, 1, &len);
-    int opt = 1, dbg = 1, cov = 0;
+    int opt = 1, dbg = 1, cov = 0, type_info = 0;
     if (lua_istable(L, 2)) {
         lua_getfield(L, 2, "optimizationLevel");
         if (lua_isnumber(L, -1)) opt = lua_tointeger(L, -1);
@@ -2177,9 +2177,12 @@ static int l_luau_compile(lua_State* L) {
         lua_getfield(L, 2, "coverageLevel");
         if (lua_isnumber(L, -1)) cov = lua_tointeger(L, -1);
         lua_pop(L, 1);
+        lua_getfield(L, 2, "typeInfoLevel");
+        if (lua_isnumber(L, -1)) type_info = lua_tointeger(L, -1);
+        lua_pop(L, 1);
     }
     auto* ctx = get_ctx(L);
-    std::string bc = compile_with_cache(ctx, src, len, opt, dbg, cov);
+    std::string bc = compile_with_cache(ctx, src, len, opt, dbg, cov, type_info);
     if (!bc.empty() && static_cast<uint8_t>(bc[0]) == 0) {
         luaL_error(L, "%s", bc.c_str() + 1);
     }
@@ -4694,7 +4697,7 @@ int32_t lb_compile_source(
     lua_CompileOptions opts = {};
     opts.optimizationLevel = opt_level;
     opts.debugLevel = debug_level;
-    opts.typeInfoLevel = 1;
+    opts.typeInfoLevel = 0;
     opts.coverageLevel = coverage_level;
     opts.disabledBuiltins = kDisabledBuiltins;
     size_t bc_size = 0;
