@@ -86,13 +86,19 @@ function roblox.implementProperty(className: string, propName: string, getter: (
 end
 
 -- ---------------------------------------------------------------------------
+local _f32buf = buffer.create(4)
+local function f32(n: number): number
+	buffer.writef32(_f32buf, 0, n)
+	return buffer.readf32(_f32buf, 0)
+end
+
 -- Vector2
 -- ---------------------------------------------------------------------------
 local Vector2MT = {}
 Vector2MT.__type = "Vector2"
 
 local function newVector2(x: number?, y: number?)
-	return setmetatable({ X = x or 0, Y = y or 0 }, Vector2MT)
+	return setmetatable({ X = f32(x or 0), Y = f32(y or 0) }, Vector2MT)
 end
 
 Vector2MT.__index = function(self, k)
@@ -158,7 +164,7 @@ local Vector3MT = {}
 Vector3MT.__type = "Vector3"
 
 local function newVector3(x: number?, y: number?, z: number?)
-	return setmetatable({ X = x or 0, Y = y or 0, Z = z or 0 }, Vector3MT)
+	return setmetatable({ X = f32(x or 0), Y = f32(y or 0), Z = f32(z or 0) }, Vector3MT)
 end
 
 Vector3MT.__index = function(self, k)
@@ -503,11 +509,6 @@ roblox.CFrame = {
 -- ---------------------------------------------------------------------------
 local Color3MT = {}
 Color3MT.__type = "Color3"
-local _c3f32 = buffer.create(4)
-local function f32(n: number): number
-	buffer.writef32(_c3f32, 0, n)
-	return buffer.readf32(_c3f32, 0)
-end
 
 local function newColor3(r: number?, g: number?, b: number?)
 	return setmetatable({ R = f32(r or 0), G = f32(g or 0), B = f32(b or 0) }, Color3MT)
