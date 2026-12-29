@@ -121,6 +121,11 @@ local fn = luau.load(bc, { debugName = "dyn_test" })
 check(fn(10) == 31, "luau.compile + luau.load")
 local envFn = luau.load("return customVal + 5", { environment = { customVal = 37 }, injectGlobals = true })
 check(envFn() == 42, "luau.load custom environment")
+local bcTyped = luau.compile("export type A = {\n\ta: number,\n}\nlocal x: A? = f()\nreturn g(x)", { debugLevel = 0, optimizationLevel = 1 })
+local bcPlain = luau.compile("\n\n\nlocal x = f()\nreturn g(x)", { debugLevel = 0, optimizationLevel = 1 })
+check(bcTyped == bcPlain, "luau.compile default typeInfoLevel=0 strips type info")
+local bcWithTypes = luau.compile("export type A = {\n\ta: number,\n}\nlocal x: A? = f()\nreturn g(x)", { debugLevel = 0, optimizationLevel = 1, typeInfoLevel = 1 })
+check(bcWithTypes ~= bcPlain, "luau.compile respects explicit typeInfoLevel=1")
 
 -- 7. @lune/stdio
 check(stdio.format("a", 1, true) == "a 1 true", "stdio.format")
