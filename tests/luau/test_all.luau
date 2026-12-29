@@ -356,6 +356,64 @@ do
 	end)(), "binary PROP chunk writes BasePart.Size as lowercase 'size'")
 end
 
+-- type() returns "userdata" for Roblox types while typeof() returns exact type name
+do
+	check(type(roblox.Vector3.new(1, 2, 3)) == "userdata", "type(Vector3) == userdata")
+	check(typeof(roblox.Vector3.new(1, 2, 3)) == "Vector3", "typeof(Vector3) == Vector3")
+	check(type(roblox.CFrame.identity) == "userdata", "type(CFrame) == userdata")
+	check(type(roblox.Instance.new("Part")) == "userdata", "type(Instance) == userdata")
+	check(typeof(roblox.Instance.new("Part")) == "Instance", "typeof(Instance) == Instance")
+	check(type(roblox.Color3.new(1, 0, 0)) == "userdata", "type(Color3) == userdata")
+	check(type(roblox.Enum.Material.Plastic) == "userdata", "type(EnumItem) == userdata")
+	local custom = setmetatable({}, { __type = "CustomThing" })
+	check(type(custom) == "table" and typeof(custom) == "CustomThing", "custom __type table stays type=table")
+end
+
+-- XML .rbxlx deserialization parity (Color3, Color3uint8, Vector3 size, CoordinateFrame, token, float wireType, Content, BinaryString tags/attrs, self-closing Item)
+do
+	local xml = [[<roblox version="4">
+<Item class="Lighting" referent="L1"><Properties>
+<string name="Name">Lighting</string>
+<Color3 name="Ambient"><R>0.25</R><G>0.5</G><B>0.75</B></Color3>
+<float name="Brightness">2</float>
+<float name="EnvironmentSpecularScale">0.3</float>
+<token name="Technology">3</token>
+</Properties></Item>
+<Item class="Workspace" referent="W1"><Properties><string name="Name">Workspace</string></Properties>
+<Item class="Part" referent="P1"><Properties>
+<string name="Name">Floor</string>
+<Color3uint8 name="Color3uint8">4294901760</Color3uint8>
+<token name="Material">272</token>
+<Vector3 name="size"><X>10</X><Y>2</Y><Z>12</Z></Vector3>
+<CoordinateFrame name="CFrame"><X>1</X><Y>2</Y><Z>3</Z><R00>1</R00><R01>0</R01><R02>0</R02><R10>0</R10><R11>1</R11><R12>0</R12><R20>0</R20><R21>0</R21><R22>1</R22></CoordinateFrame>
+<BinaryString name="Tags">YWxwaGEAYmV0YQ==</BinaryString>
+</Properties></Item>
+<Item class="Folder" referent="F1"/>
+<Item class="Folder" referent="F2"><Properties><string name="Name">AfterSelfClose</string></Properties></Item>
+<Item class="MeshPart" referent="M1"><Properties>
+<string name="Name">Mesh</string>
+<Content name="MeshContent"><uri>rbxassetid://123</uri></Content>
+<Content name="TextureContent"><null></null></Content>
+</Properties></Item>
+</Item>
+</roblox>]]
+	local dm = roblox.deserializePlace(xml)
+	local lit = dm:GetService("Lighting")
+	check(math.abs(lit.Ambient.R - 0.25) < 1e-5 and math.abs(lit.Ambient.B - 0.75) < 1e-5, "xml Color3")
+	check(lit.Brightness == 2 and math.abs(lit.EnvironmentSpecularScale - 0.3) < 1e-5 and lit.Technology == 3, "xml float and token")
+	local ws = dm:GetService("Workspace")
+	local flr = ws:FindFirstChild("Floor")
+	check(flr ~= nil and flr.Size.X == 10 and flr.Size.Y == 2 and flr.Size.Z == 12, "xml Vector3 size")
+	check(flr ~= nil and flr.Color.R == 1 and flr.Color.G == 0 and flr.Color.B == 0, "xml Color3uint8")
+	check(flr ~= nil and flr.Material == roblox.Enum.Material.SmoothPlastic, "xml Material token")
+	check(flr ~= nil and flr.CFrame.Position.X == 1 and flr.CFrame.Position.Y == 2 and flr.CFrame.Position.Z == 3, "xml CoordinateFrame")
+	check(flr ~= nil and flr:HasTag("alpha") and flr:HasTag("beta"), "xml BinaryString Tags")
+	local after = ws:FindFirstChild("AfterSelfClose")
+	check(after ~= nil and after.Parent == ws, "xml self-closing Item pops stack")
+	local mp = ws:FindFirstChild("Mesh")
+	check(mp ~= nil and mp.MeshContent == "rbxassetid://123" and mp.TextureContent == "", "xml Content uri and null")
+end
+
 print(string.format("lune-blood integration tests: %d passed, %d failed", passed, failed))
 if failed > 0 then
 	process.exit(1)

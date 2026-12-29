@@ -10,7 +10,7 @@
 // with native-speed Luau CodeGen JIT compilation (so Vector3/CFrame/Instance
 // math & methods compile straight to native ARM64/x86-64 machine code!).
 static const char* kRobloxModuleSource = R"LUAU(
-local _deserializeBinary, _serializeBinary = ...
+local _deserializeBinary, _serializeBinary, _deserializeXml, _rawtype = ...
 local roblox = {}
 
 -- ---------------------------------------------------------------------------
@@ -662,7 +662,7 @@ roblox.UDim = { new = newUDim }
 
 local UDim2MT = { __type = "UDim2" }
 local function newUDim2(a, b, c, d)
-	if type(a) == "table" and getmetatable(a) == UDimMT then
+	if _rawtype(a) == "table" and getmetatable(a) == UDimMT then
 		return setmetatable({ X = a, Y = b or newUDim(0, 0) }, UDim2MT)
 	end
 	return setmetatable({ X = newUDim(a or 0, b or 0), Y = newUDim(c or 0, d or 0) }, UDim2MT)
@@ -707,7 +707,7 @@ roblox.NumberSequenceKeypoint = {
 local NSMT = { __type = "NumberSequence" }
 roblox.NumberSequence = {
 	new = function(a, b)
-		if type(a) == "table" then return setmetatable({ Keypoints = a }, NSMT) end
+		if _rawtype(a) == "table" then return setmetatable({ Keypoints = a }, NSMT) end
 		return setmetatable({
 			Keypoints = {
 				roblox.NumberSequenceKeypoint.new(0, a, 0),
@@ -724,7 +724,7 @@ roblox.ColorSequenceKeypoint = {
 local CSMT = { __type = "ColorSequence" }
 roblox.ColorSequence = {
 	new = function(a, b)
-		if type(a) == "table" and getmetatable(a) ~= Color3MT then
+		if _rawtype(a) == "table" and getmetatable(a) ~= Color3MT then
 			return setmetatable({ Keypoints = a }, CSMT)
 		end
 		return setmetatable({
@@ -752,7 +752,7 @@ roblox.Font = {
 local RectMT = { __type = "Rect" }
 roblox.Rect = {
 	new = function(a, b, c, d)
-		if type(a) == "table" then
+		if _rawtype(a) == "table" then
 			return setmetatable({ Min = a, Max = b, Width = b.X - a.X, Height = b.Y - a.Y }, RectMT)
 		end
 		local mn, mx = newVector2(a, b), newVector2(c, d)
@@ -894,7 +894,7 @@ InstanceMT.__type = "Instance"
 local function setParent(child, newParent)
 	if rawget(child, "_destroyed") then
 		if newParent ~= nil then
-			local newName = if type(newParent) == "table" then tostring(rawget(newParent, "_name") or "Instance") else tostring(newParent)
+			local newName = if _rawtype(newParent) == "table" then tostring(rawget(newParent, "_name") or "Instance") else tostring(newParent)
 			error(string.format("The Parent property of %s is locked, current parent: NULL, new parent %s", tostring(rawget(child, "_name")), newName), 2)
 		end
 		return
@@ -1109,7 +1109,7 @@ InstanceMT.__index = function(self, k)
 	if p ~= nil then return p end
 	if k == "Position" and isBasePartClass(cls) then
 		local cf = props.CFrame
-		if type(cf) == "table" and getmetatable(cf) == CFrameMT then
+		if _rawtype(cf) == "table" and getmetatable(cf) == CFrameMT then
 			return newVector3(cf.X, cf.Y, cf.Z)
 		end
 	end
@@ -1125,11 +1125,11 @@ local function checkValueType(cls: string, prop: string, v: any, expected: strin
 			error(string.format("Invalid value for %s.%s: expected %s, got %s", cls, prop, expected, type(v)), 3)
 		end
 	elseif expected == "Vector3" then
-		if type(v) ~= "table" or getmetatable(v) ~= Vector3MT then
+		if _rawtype(v) ~= "table" or getmetatable(v) ~= Vector3MT then
 			error(string.format("Invalid value for %s.%s: expected Vector3", cls, prop), 3)
 		end
 	elseif expected == "Vector2" then
-		if type(v) ~= "table" or getmetatable(v) ~= Vector2MT then
+		if _rawtype(v) ~= "table" or getmetatable(v) ~= Vector2MT then
 			error(string.format("Invalid value for %s.%s: expected Vector2", cls, prop), 3)
 		end
 	end
@@ -1297,10 +1297,10 @@ roblox.Instance = { new = newInstance }
 -- ---------------------------------------------------------------------------
 function roblox.typeof(v: any): string
 	local mt = getmetatable(v)
-	if type(mt) == "table" and type(mt.__type) == "string" then
+	if _rawtype(mt) == "table" and _rawtype(mt.__type) == "string" then
 		return mt.__type
 	end
-	return type(v)
+	return _rawtype(v)
 end
 
 local reflectionClasses = {
@@ -1561,6 +1561,9 @@ function roblox.deserializeModel(contents: string)
 		end
 		if __lb_trigger_fallback then __lb_trigger_fallback("roblox.deserializeModel binary") end
 	end
+	if _deserializeXml then
+		return _deserializeXml(contents, false, _rbxlCtors)
+	end
 	return parseXmlItems(contents)
 end
 
@@ -1570,6 +1573,9 @@ function roblox.deserializePlace(contents: string)
 			return _deserializeBinary(contents, true, _rbxlCtors)
 		end
 		if __lb_trigger_fallback then __lb_trigger_fallback("roblox.deserializePlace binary") end
+	end
+	if _deserializeXml then
+		return _deserializeXml(contents, true, _rbxlCtors)
 	end
 	local dm = newInstance("DataModel")
 	dm.Name = "DataModel"
@@ -1601,6 +1607,8 @@ int lb_open_roblox(lua_State* L) {
     }
     lua_pushcfunction(L, lb_rbxl_deserialize_lua, "__lb_rbxl_deserialize");
     lua_pushcfunction(L, lb_rbxl_serialize_lua, "__lb_rbxl_serialize");
-    lua_call(L, 2, 1);
+    lua_pushcfunction(L, lb_rbxlx_deserialize_lua, "__lb_rbxlx_deserialize");
+    lua_pushcfunction(L, lb_rawtype_lua, "__lb_rawtype");
+    lua_call(L, 4, 1);
     return 1;
 }
