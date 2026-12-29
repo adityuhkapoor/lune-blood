@@ -4392,8 +4392,10 @@ static void drain_scheduler(RuntimeCtx* ctx) {
 // ---------------------------------------------------------------------------
 static std::string caller_source_path(lua_State* L) {
     lua_Debug ar;
-    if (lua_getinfo(L, 1, "s", &ar) && ar.source && ar.source[0] == '@') {
-        return std::string(ar.source + 1);
+    for (int level = 1; lua_getinfo(L, level, "s", &ar); ++level) {
+        if (ar.source && ar.source[0] == '@') {
+            return std::string(ar.source + 1);
+        }
     }
     auto* ctx = get_ctx(L);
     return ctx ? ctx->script_path : std::string();

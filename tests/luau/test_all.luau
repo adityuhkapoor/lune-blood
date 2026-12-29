@@ -222,6 +222,22 @@ buffer.writef32(c3buf, 4, c3.G)
 buffer.writef32(c3buf, 8, c3.B)
 check(c3.R == buffer.readf32(c3buf, 0) and c3.G == buffer.readf32(c3buf, 4) and c3.B == buffer.readf32(c3buf, 8), "Color3 stores exact f32 components")
 
+local v3 = roblox.Vector3.new(0.1, 0.2, 0.3)
+local v2 = roblox.Vector2.new(0.1, 0.2)
+buffer.writef32(c3buf, 0, v3.X)
+buffer.writef32(c3buf, 4, v3.Y)
+buffer.writef32(c3buf, 8, v3.Z)
+check(v3.X == buffer.readf32(c3buf, 0) and v3.Y == buffer.readf32(c3buf, 4) and v3.Z == buffer.readf32(c3buf, 8), "Vector3 stores exact f32 components")
+check(v2.X == buffer.readf32(c3buf, 0) and v2.Y == buffer.readf32(c3buf, 4), "Vector2 stores exact f32 components")
+
+local pcDir = "/tmp/lune_blood_pcall_req_" .. tostring(math.floor(os.clock() * 1000000))
+fs.writeDir(pcDir)
+fs.writeFile(pcDir .. "/leaf.luau", "return 99")
+fs.writeFile(pcDir .. "/mid.luau", 'local ok, v = pcall(require, "./leaf"); return if ok then v else -1')
+local okPc, pcVal = pcall(require, pcDir .. "/mid")
+check(okPc and pcVal == 99, "pcall(require, './...') resolves relative to calling Luau module")
+fs.removeDir(pcDir)
+
 if process.os ~= "windows" then
 	local symRoot = "/tmp/lune_blood_symlink_test_" .. tostring(math.floor(os.clock() * 1000000))
 	fs.writeDir(symRoot .. "/real_dir")
