@@ -36,6 +36,8 @@ local function classAncestry(className: string): { string }
 		table.insert(chain, "GuiBase2d")
 	elseif className == "StringValue" or className == "NumberValue" or className == "IntValue" or className == "BoolValue" or className == "ObjectValue" or className == "Color3Value" or className == "Vector3Value" or className == "CFrameValue" then
 		table.insert(chain, "ValueBase")
+	elseif className == "SpotLight" or className == "PointLight" or className == "SurfaceLight" then
+		table.insert(chain, "Light")
 	elseif className == "DataModel" then
 		table.insert(chain, "ServiceProvider")
 	end
@@ -341,6 +343,55 @@ local function cfLookAt(at, lookAt, up)
 	)
 end
 
+local function cfToQuat(a)
+	local m00, m01, m02 = a._r00, a._r01, a._r02
+	local m10, m11, m12 = a._r10, a._r11, a._r12
+	local m20, m21, m22 = a._r20, a._r21, a._r22
+	local tr = m00 + m11 + m22
+	local qw, qx, qy, qz
+	if tr > 0 then
+		local s = math.sqrt(tr + 1.0) * 2
+		qw = 0.25 * s
+		qx = (m21 - m12) / s
+		qy = (m02 - m20) / s
+		qz = (m10 - m01) / s
+	elseif m00 > m11 and m00 > m22 then
+		local s = math.sqrt(1.0 + m00 - m11 - m22) * 2
+		qw = (m21 - m12) / s
+		qx = 0.25 * s
+		qy = (m01 + m10) / s
+		qz = (m02 + m20) / s
+	elseif m11 > m22 then
+		local s = math.sqrt(1.0 + m11 - m00 - m22) * 2
+		qw = (m02 - m20) / s
+		qx = (m01 + m10) / s
+		qy = 0.25 * s
+		qz = (m12 + m21) / s
+	else
+		local s = math.sqrt(1.0 + m22 - m00 - m11) * 2
+		qw = (m10 - m01) / s
+		qx = (m02 + m20) / s
+		qy = (m12 + m21) / s
+		qz = 0.25 * s
+	end
+	local mag = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+	if mag > 0 then
+		qx, qy, qz, qw = qx / mag, qy / mag, qz / mag, qw / mag
+	end
+	return qx, qy, qz, qw
+end
+
+local function cfFromQuat(x, y, z, qx, qy, qz, qw)
+	local mag = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+	if mag > 0 then qx, qy, qz, qw = qx / mag, qy / mag, qz / mag, qw / mag end
+	return mkCFrame(
+		x, y, z,
+		1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw),     2 * (qx * qz + qy * qw),
+		2 * (qx * qy + qz * qw),     1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw),
+		2 * (qx * qz - qy * qw),     2 * (qy * qz + qx * qw),     1 - 2 * (qx * qx + qy * qy)
+	)
+end
+
 local function cfNew(...)
 	local n = select("#", ...)
 	if n == 0 then
@@ -441,19 +492,44 @@ CFrameMT.__index = function(self, k)
 		end
 	elseif k == "ToAxisAngle" then
 		return function(a)
-			local tr = a._r00 + a._r11 + a._r22
-			local ang = math.acos(math.clamp((tr - 1) * 0.5, -1, 1))
-			if ang < 1e-6 then return newVector3(1, 0, 0), 0 end
-			local s = 2 * math.sin(ang)
-			return newVector3((a._r21 - a._r12) / s, (a._r02 - a._r20) / s, (a._r10 - a._r01) / s).Unit, ang
+			local qx, qy, qz, qw = cfToQuat(a)
+			if qw < 0 then qx, qy, qz, qw = -qx, -qy, -qz, -qw end
+			local sinHalf = math.sqrt(qx * qx + qy * qy + qz * qz)
+			if sinHalf < 1e-8 then return newVector3(1, 0, 0), 0 end
+			return newVector3(qx / sinHalf, qy / sinHalf, qz / sinHalf), 2 * math.atan2(sinHalf, qw)
 		end
 	elseif k == "Lerp" then
 		return function(a, b, alpha)
-			local rel = cfMulCF(cfInverse(a), b)
-			local axis, ang = rel:ToAxisAngle()
-			local rot = cfMulCF(a.Rotation, cfFromAxisAngle(axis, ang * alpha))
-			local p = a.Position:Lerp(b.Position, alpha)
-			return mkCFrame(p.X, p.Y, p.Z, rot._r00, rot._r01, rot._r02, rot._r10, rot._r11, rot._r12, rot._r20, rot._r21, rot._r22)
+			local ax, ay, az, aw = cfToQuat(a)
+			local bx, by, bz, bw = cfToQuat(b)
+			local dot = ax * bx + ay * by + az * bz + aw * bw
+			if dot < 0 then
+				bx, by, bz, bw = -bx, -by, -bz, -bw
+				dot = -dot
+			end
+			local qx, qy, qz, qw
+			if dot > 0.999995 then
+				qx = ax + (bx - ax) * alpha
+				qy = ay + (by - ay) * alpha
+				qz = az + (bz - az) * alpha
+				qw = aw + (bw - aw) * alpha
+			else
+				local theta0 = math.acos(math.clamp(dot, -1, 1))
+				local theta = theta0 * alpha
+				local sin0 = math.sin(theta0)
+				local s0 = math.cos(theta) - dot * math.sin(theta) / sin0
+				local s1 = math.sin(theta) / sin0
+				qx = s0 * ax + s1 * bx
+				qy = s0 * ay + s1 * by
+				qz = s0 * az + s1 * bz
+				qw = s0 * aw + s1 * bw
+			end
+			return cfFromQuat(
+				a.X + (b.X - a.X) * alpha,
+				a.Y + (b.Y - a.Y) * alpha,
+				a.Z + (b.Z - a.Z) * alpha,
+				qx, qy, qz, qw
+			)
 		end
 	elseif k == "FuzzyEq" then
 		return function(a, b, eps)
@@ -816,6 +892,13 @@ local InstanceMT = {}
 InstanceMT.__type = "Instance"
 
 local function setParent(child, newParent)
+	if rawget(child, "_destroyed") then
+		if newParent ~= nil then
+			local newName = if type(newParent) == "table" then tostring(rawget(newParent, "_name") or "Instance") else tostring(newParent)
+			error(string.format("The Parent property of %s is locked, current parent: NULL, new parent %s", tostring(rawget(child, "_name")), newName), 2)
+		end
+		return
+	end
 	local old = rawget(child, "_parent")
 	if old == newParent then return end
 	if old then
@@ -947,6 +1030,7 @@ function InstanceMethods:GetFullName()
 end
 function InstanceMethods:Destroy()
 	setParent(self, nil)
+	rawset(self, "_destroyed", true)
 	local ch = rawget(self, "_children")
 	for i = #ch, 1, -1 do
 		ch[i]:Destroy()
@@ -1191,6 +1275,16 @@ newInstance = function(className: string, parent: any?)
 		props.Value = newVector3(0, 0, 0)
 	elseif className == "CFrameValue" then
 		props.Value = roblox.CFrame.identity
+	elseif className == "SpotLight" or className == "PointLight" or className == "SurfaceLight" then
+		props.Enabled = true
+		props.Brightness = 1
+		props.Color = newColor3(1, 1, 1)
+		props.Range = if className == "PointLight" then 8 else 16
+		props.Shadows = false
+		if className == "SpotLight" or className == "SurfaceLight" then
+			props.Angle = 90
+			props.Face = roblox.Enum.NormalId.Front
+		end
 	end
 	if parent then setParent(inst, parent) end
 	return inst
@@ -1209,11 +1303,110 @@ function roblox.typeof(v: any): string
 	return type(v)
 end
 
+local reflectionClasses = {
+	Instance = {
+		Name = "Instance",
+		Superclass = nil,
+		Properties = {
+			Archivable = {}, Capabilities = {}, ClassName = {}, Name = {}, Parent = {},
+			Sandboxed = {}, UniqueId = {},
+		},
+		Tags = {},
+	},
+	GuiBase = { Name = "GuiBase", Superclass = "Instance", Properties = {}, Tags = {} },
+	GuiBase2d = {
+		Name = "GuiBase2d",
+		Superclass = "GuiBase",
+		Properties = {
+			AbsolutePosition = {}, AbsoluteRotation = {}, AbsoluteSize = {}, AutoLocalize = {},
+			RootLocalizationTable = {}, SelectionBehaviorDown = {}, SelectionBehaviorLeft = {},
+			SelectionBehaviorRight = {}, SelectionBehaviorUp = {}, SelectionGroup = {},
+		},
+		Tags = {},
+	},
+	GuiObject = {
+		Name = "GuiObject",
+		Superclass = "GuiBase2d",
+		Properties = {
+			Active = {}, AnchorPoint = {}, AutomaticSize = {}, BackgroundColor3 = {},
+			BackgroundTransparency = {}, BorderColor3 = {}, BorderMode = {}, BorderSizePixel = {},
+			ClipsDescendants = {}, Draggable = {}, InputSink = {}, Interactable = {},
+			LayoutOrder = {}, NextSelectionDown = {}, NextSelectionLeft = {},
+			NextSelectionRight = {}, NextSelectionUp = {}, Position = {}, Rotation = {},
+			Selectable = {}, SelectionImageObject = {}, SelectionOrder = {}, Size = {},
+			SizeConstraint = {}, Transparency = {}, Visible = {}, ZIndex = {},
+		},
+		Tags = {},
+	},
+	TextBox = {
+		Name = "TextBox",
+		Superclass = "GuiObject",
+		Properties = {
+			ClearTextOnFocus = {}, ContentText = {}, CursorPosition = {}, Font = {},
+			FontFace = {}, LineHeight = {}, LocalizationMatchIdentifier = {},
+			LocalizationMatchedSourceText = {}, MaxVisibleGraphemes = {}, MultiLine = {},
+			OpenTypeFeatures = {}, OpenTypeFeaturesError = {}, PlaceholderColor3 = {},
+			PlaceholderText = {}, RichText = {}, SelectionStart = {}, ShowNativeInput = {},
+			Text = {}, TextBounds = {}, TextColor3 = {}, TextDirection = {}, TextEditable = {},
+			TextFits = {}, TextScaled = {}, TextSize = {}, TextStrokeColor3 = {},
+			TextStrokeTransparency = {}, TextTransparency = {}, TextTruncate = {},
+			TextWrapped = {}, TextXAlignment = {}, TextYAlignment = {},
+		},
+		Tags = {},
+	},
+	TextLabel = {
+		Name = "TextLabel",
+		Superclass = "GuiObject",
+		Properties = {
+			ContentText = {}, Font = {}, FontFace = {}, LineHeight = {},
+			MaxVisibleGraphemes = {}, OpenTypeFeatures = {}, OpenTypeFeaturesError = {},
+			RichText = {}, Text = {}, TextBounds = {}, TextColor3 = {}, TextDirection = {},
+			TextFits = {}, TextScaled = {}, TextSize = {}, TextStrokeColor3 = {},
+			TextStrokeTransparency = {}, TextTransparency = {}, TextTruncate = {},
+			TextWrapped = {}, TextXAlignment = {}, TextYAlignment = {},
+		},
+		Tags = {},
+	},
+	TextButton = {
+		Name = "TextButton",
+		Superclass = "GuiObject",
+		Properties = {
+			AutoButtonColor = {}, ContentText = {}, Font = {}, FontFace = {}, LineHeight = {},
+			MaxVisibleGraphemes = {}, Modal = {}, OpenTypeFeatures = {},
+			OpenTypeFeaturesError = {}, RichText = {}, Selected = {}, Style = {}, Text = {},
+			TextBounds = {}, TextColor3 = {}, TextDirection = {}, TextFits = {},
+			TextScaled = {}, TextSize = {}, TextStrokeColor3 = {}, TextStrokeTransparency = {},
+			TextTransparency = {}, TextTruncate = {}, TextWrapped = {}, TextXAlignment = {},
+			TextYAlignment = {},
+		},
+		Tags = {},
+	},
+	Frame = {
+		Name = "Frame",
+		Superclass = "GuiObject",
+		Properties = { Style = {} },
+		Tags = {},
+	},
+}
+
 function roblox.getReflectionDatabase()
 	return {
 		Version = "1.0",
-		GetClassNames = function() return { "Instance", "DataModel", "Workspace", "Folder", "Model", "Part", "MeshPart", "Script", "LocalScript", "ModuleScript" } end,
-		GetClass = function(_, name) return { Name = name, Superclass = "Instance", Properties = {}, Tags = {} } end,
+		GetClassNames = function()
+			return {
+				"Instance", "DataModel", "Workspace", "Folder", "Model", "Part", "MeshPart",
+				"Script", "LocalScript", "ModuleScript", "GuiBase", "GuiBase2d", "GuiObject",
+				"Frame", "TextLabel", "TextButton", "TextBox",
+			}
+		end,
+		GetClass = function(_, name)
+			local known = reflectionClasses[name]
+			if known then return known end
+			if name == "Instance" then
+				return reflectionClasses.Instance
+			end
+			return { Name = name, Superclass = "Instance", Properties = {}, Tags = {} }
+		end,
 		GetEnumNames = function() return {} end,
 	}
 end

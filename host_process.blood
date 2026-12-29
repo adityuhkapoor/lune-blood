@@ -3,10 +3,15 @@ namespace lune_blood
 // Native Blood @lune/process implementation backed by std.sys.Process, std.sys.Env, std.sys.Fs.
 
 pub fn proc_cwd() -> str needs { std.sys.Fs } {
-    try {
+    let dir = try {
         std.sys.Fs.resolve(".")?
     } catch {
         std.sys.IoError { .. } => ".",
+    }
+    if std.os.windows() {
+        if dir.ends_with("\\") || dir.ends_with("/") { dir } else { "${dir}\\" }
+    } else {
+        if dir.ends_with("/") { dir } else { "${dir}/" }
     }
 }
 

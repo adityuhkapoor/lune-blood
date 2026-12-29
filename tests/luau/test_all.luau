@@ -249,6 +249,113 @@ if process.os ~= "windows" then
 	fs.removeDir(symRoot)
 end
 
+-- process.cwd trailing separator
+local sep = if process.os == "windows" then "\\" else "/"
+check(string.sub(process.cwd, -1) == sep or (process.os == "windows" and string.sub(process.cwd, -1) == "/"), "process.cwd ends with path separator")
+
+-- Instance:Destroy() locks Parent
+do
+	local holder = roblox.Instance.new("Folder")
+	local part = roblox.Instance.new("Part")
+	part.Name = "TempPart"
+	part.Parent = holder
+	part:Destroy()
+	local okReparent, errReparent = pcall(function()
+		part.Parent = holder
+	end)
+	check(not okReparent and string.find(tostring(errReparent), "The Parent property of TempPart is locked", 1, true) ~= nil, "destroyed Instance throws on reparent")
+	local okNil = pcall(function()
+		part.Parent = nil
+	end)
+	check(okNil, "destroyed Instance allows setting Parent = nil")
+end
+
+-- Light inheritance for SpotLight, PointLight, SurfaceLight
+do
+	for _, cls in { "SpotLight", "PointLight", "SurfaceLight" } do
+		local holder = roblox.Instance.new("Part")
+		local light = roblox.Instance.new(cls)
+		light.Parent = holder
+		check(light:IsA("Light"), cls .. ":IsA('Light')")
+		check(light.Enabled == true and light.Brightness == 1 and light.Color.R == 1, cls .. " defaults")
+		check(holder:FindFirstChildWhichIsA("Light") == light, "FindFirstChildWhichIsA('Light') finds " .. cls)
+	end
+end
+
+-- getReflectionDatabase() terminates cleanly at Instance and populates TextBox properties
+do
+	local db = roblox.getReflectionDatabase()
+	check(db:GetClass("Instance").Superclass == nil, "reflection Instance has nil Superclass")
+	local seen = {}
+	local cur = db:GetClass("TextBox")
+	local steps = 0
+	while cur and steps < 20 do
+		steps += 1
+		for k in cur.Properties do
+			seen[k] = true
+		end
+		cur = if cur.Superclass then db:GetClass(cur.Superclass) else nil
+	end
+	check(cur == nil and seen.Name and seen.Visible and seen.Text and seen.PlaceholderText and seen.ClearTextOnFocus, "reflection TextBox ancestry terminates with valid props")
+	check(not seen.ClearTextOnFocusLost, "reflection TextBox omits invalid ClearTextOnFocusLost")
+end
+
+-- CFrame:Lerp quaternion SLERP accuracy (including near-180-degree rotation)
+do
+	local a = roblox.CFrame.Angles(0.1, 0.2, 0.3)
+	local b = roblox.CFrame.Angles(0.1, 0.2 + math.pi - 0.001, 0.3)
+	local mid = a:Lerp(b, 0.5)
+	local rel1 = a:Inverse() * mid
+	local rel2 = mid:Inverse() * b
+	local _, ang1 = rel1:ToAxisAngle()
+	local _, ang2 = rel2:ToAxisAngle()
+	check(math.abs(ang1 - ang2) < 1e-4, "CFrame:Lerp near-pi splits rotation evenly")
+	local _, exactAng = (roblox.CFrame.Angles(0, math.pi, 0)):ToAxisAngle()
+	check(math.abs(exactAng - math.pi) < 1e-5, "CFrame:ToAxisAngle handles exact pi")
+end
+
+-- zstd compression level honors high levels and round-trips
+do
+	local sampleLines = {}
+	for i = 1, 120 do
+		local a = (i * 37) % 97
+		local b = (i * 53 + 11) % 89
+		table.insert(sampleLines, string.format('["item_%02d_%02d"] = { a = %d, b = %d, c = %d, tag = "grp_%d" },', a, b, i * 13 % 251, i * 29 % 241, (a + b) % 7, i % 11))
+	end
+	local sample = table.concat(sampleLines, "\n")
+	local cLow = serde.compress("zstd", sample, 1)
+	local cHigh = serde.compress("zstd", sample, 19)
+	check(serde.decompress("zstd", cLow) == sample, "zstd level 1 round-trips")
+	check(serde.decompress("zstd", cHigh) == sample, "zstd level 19 round-trips")
+	check(#cHigh < #cLow, "zstd level 19 compresses tighter than level 1")
+end
+
+-- Part.Size serializes with lowercase wire property name "size"
+do
+	local dm = roblox.Instance.new("DataModel")
+	local ws = dm:GetService("Workspace")
+	local p = roblox.Instance.new("Part")
+	p.Size = roblox.Vector3.new(3, 4, 5)
+	p.Parent = ws
+	local bin = roblox.serializePlace(dm)
+	check(string.find(bin, "\4\0\0\0size\x0E", 1, true) ~= nil or (function()
+		local pos = 33
+		while pos + 16 <= #bin do
+			local kind, clen, ulen, _, start = string.unpack("<c4I4I4I4", bin, pos)
+			if kind == "END\0" then break end
+			local body = string.sub(bin, start, start + (if clen > 0 then clen else ulen) - 1)
+			if clen > 0 then
+				body = serde.decompress(if string.sub(body, 1, 4) == "\x28\xb5\x2f\xfd" then "zstd" else "lz4", body)
+			end
+			if kind == "PROP" and string.find(body, "\4\0\0\0size\x0E", 1, true) ~= nil then
+				return true
+			end
+			pos = start + (if clen > 0 then clen else ulen)
+		end
+		return false
+	end)(), "binary PROP chunk writes BasePart.Size as lowercase 'size'")
+end
+
 print(string.format("lune-blood integration tests: %d passed, %d failed", passed, failed))
 if failed > 0 then
 	process.exit(1)

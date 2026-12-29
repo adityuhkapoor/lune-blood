@@ -36,6 +36,7 @@
 #include <direct.h>
 #else
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -1993,13 +1994,81 @@ static int l_serde_decode(lua_State* L) {
     return 0;
 }
 
+#if !defined(_WIN32)
+using zstd_compress_fn = size_t (*)(void*, size_t, const void*, size_t, int);
+using zstd_bound_fn = size_t (*)(size_t);
+using zstd_is_error_fn = unsigned (*)(size_t);
+
+struct LibZstd {
+    zstd_compress_fn compress = nullptr;
+    zstd_bound_fn compress_bound = nullptr;
+    zstd_is_error_fn is_error = nullptr;
+};
+
+static const LibZstd& get_libzstd() {
+    static LibZstd api;
+    static std::once_flag once;
+    std::call_once(once, []() {
+#if defined(__APPLE__)
+        static const char* kCandidates[] = {
+            "libzstd.1.dylib",
+            "/opt/homebrew/lib/libzstd.1.dylib",
+            "/opt/homebrew/opt/zstd/lib/libzstd.1.dylib",
+            "/usr/local/lib/libzstd.1.dylib",
+            "/usr/local/opt/zstd/lib/libzstd.1.dylib",
+            "libzstd.dylib",
+        };
+#else
+        static const char* kCandidates[] = {
+            "libzstd.so.1",
+            "libzstd.so",
+        };
+#endif
+        for (const char* name : kCandidates) {
+            void* handle = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+            if (!handle) continue;
+            auto c = reinterpret_cast<zstd_compress_fn>(dlsym(handle, "ZSTD_compress"));
+            auto b = reinterpret_cast<zstd_bound_fn>(dlsym(handle, "ZSTD_compressBound"));
+            auto e = reinterpret_cast<zstd_is_error_fn>(dlsym(handle, "ZSTD_isError"));
+            if (c && b && e) {
+                api.compress = c;
+                api.compress_bound = b;
+                api.is_error = e;
+                return;
+            }
+            dlclose(handle);
+        }
+    });
+    return api;
+}
+#endif
+
 static int l_serde_compress(lua_State* L) {
     size_t flen = 0, dlen = 0;
     const char* fmt = luaL_checklstring(L, 1, &flen);
     const char* data = lua_isbuffer(L, 2)
         ? static_cast<const char*>(lua_tobuffer(L, 2, &dlen))
         : luaL_checklstring(L, 2, &dlen);
-    int32_t level = luaL_optinteger(L, 3, -1);
+    bool has_level = !lua_isnoneornil(L, 3);
+    int32_t level = has_level ? luaL_checkinteger(L, 3) : -1;
+#if !defined(_WIN32)
+    if (flen == 4 && memcmp(fmt, "zstd", 4) == 0) {
+        const LibZstd& z = get_libzstd();
+        if (z.compress) {
+            int zlevel = has_level ? level : 3;
+            size_t cap = z.compress_bound(dlen);
+            std::string out(cap, '\0');
+            size_t written = z.compress(out.data(), cap, data, dlen, zlevel);
+            if (z.is_error(written)) {
+                luaL_error(L, "zstd compression failed");
+                return 0;
+            }
+            out.resize(written);
+            lua_pushlstring(L, out.data(), out.size());
+            return 1;
+        }
+    }
+#endif
     std::string req;
     req.reserve(8 + flen + dlen);
     append_u32_le(req, static_cast<uint32_t>(flen));
