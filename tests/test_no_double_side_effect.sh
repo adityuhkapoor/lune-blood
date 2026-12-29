@@ -153,7 +153,10 @@ assert(mp.Position ~= nil)
 mp.CFrame = roblox.CFrame.new(3, 4, 5)
 assert(mp.Position.X == 3 and mp.Position.Y == 4 and mp.Position.Z == 5)
 mp.Position = roblox.Vector3.new(7, 8, 9)
-assert(mp.CFrame.X == 7 and mp.CFrame.Y == 8 and mp.CFrame.Z == 9)
+assert(mp.Position.X == 7 and mp.Position.Y == 8 and mp.Position.Z == 9)
+assert(mp.CFrame.X == 3 and mp.CFrame.Y == 4 and mp.CFrame.Z == 5)
+mp.CFrame = roblox.CFrame.new(1, 2, 3)
+assert(mp.Position.X == 7 and mp.Position.Y == 8 and mp.Position.Z == 9)
 EOF
 
 : > "$UPSTREAM_LOG"

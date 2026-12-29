@@ -29,10 +29,20 @@ check(mp.PivotOffset ~= nil and mp.MeshId == "" and mp.TextureID == "", "MeshPar
 local part = roblox.Instance.new("Part")
 check(part.Shape == roblox.Enum.PartType.Block, "Part default Shape")
 part.CFrame = roblox.CFrame.new(10, 20, 30) * roblox.CFrame.Angles(0, math.pi / 2, 0)
-check(part.Position.X == 10 and part.Position.Y == 20 and part.Position.Z == 30, "CFrame write syncs Position")
+check(part.Position.X == 10 and part.Position.Y == 20 and part.Position.Z == 30, "unset Position derives from CFrame")
 part.Position = roblox.Vector3.new(1, 2, 3)
-check(part.CFrame.X == 1 and part.CFrame.Y == 2 and part.CFrame.Z == 3, "Position write syncs CFrame translation")
-check(math.abs(part.CFrame._r02 - 1) < 1e-4, "Position write preserves CFrame rotation")
+check(part.Position.X == 1 and part.Position.Y == 2 and part.Position.Z == 3, "explicit Position stored")
+check(part.CFrame.X == 10 and part.CFrame.Y == 20 and part.CFrame.Z == 30, "Position write does not mutate CFrame (Lune parity)")
+check(math.abs(part.CFrame._r02 - 1) < 1e-4, "CFrame rotation preserved")
+part.CFrame = roblox.CFrame.new(4, 5, 6)
+check(part.Position.X == 1 and part.Position.Y == 2 and part.Position.Z == 3, "CFrame write does not overwrite explicit Position (Lune parity)")
+
+local lv = roblox.Instance.new("LinearVelocity")
+lv.MaxForce = 500
+check(lv.MaxForce == 500, "LinearVelocity.MaxForce accepts number")
+check(not pcall(function() lv.MaxForce = {} end), "LinearVelocity.MaxForce rejects table")
+check(not pcall(function() lv.Force = roblox.Vector3.zero end), "LinearVelocity rejects Force")
+check(not pcall(function() lv.AngularVelocity = roblox.Vector3.zero end), "LinearVelocity rejects AngularVelocity")
 
 -- 2. Model, Script, GuiObject, and *Value defaults
 local mdl = roblox.Instance.new("Model")

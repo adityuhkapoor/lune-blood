@@ -1014,13 +1014,69 @@ InstanceMT.__index = function(self, k)
 	end
 	local m = InstanceMethods[k]
 	if m then return m end
-	local p = rawget(self, "_props")[k]
+	local props = rawget(self, "_props")
+	local p = props[k]
 	if p ~= nil then return p end
+	if k == "Position" and isBasePartClass(cls) then
+		local cf = props.CFrame
+		if type(cf) == "table" and getmetatable(cf) == CFrameMT then
+			return newVector3(cf.X, cf.Y, cf.Z)
+		end
+	end
 	for _, child in ipairs(rawget(self, "_children")) do
 		if rawget(child, "_name") == k then return child end
 	end
 	return nil
 end
+
+local function checkValueType(cls: string, prop: string, v: any, expected: string)
+	if expected == "number" or expected == "boolean" or expected == "string" then
+		if type(v) ~= expected then
+			error(string.format("Invalid value for %s.%s: expected %s, got %s", cls, prop, expected, type(v)), 3)
+		end
+	elseif expected == "Vector3" then
+		if type(v) ~= "table" or getmetatable(v) ~= Vector3MT then
+			error(string.format("Invalid value for %s.%s: expected Vector3", cls, prop), 3)
+		end
+	elseif expected == "Vector2" then
+		if type(v) ~= "table" or getmetatable(v) ~= Vector2MT then
+			error(string.format("Invalid value for %s.%s: expected Vector2", cls, prop), 3)
+		end
+	end
+end
+
+local constraintPropTypes: { [string]: { [string]: string } } = {
+	LinearVelocity = {
+		MaxForce = "number",
+		Enabled = "boolean",
+		VectorVelocity = "Vector3",
+		PlaneVelocity = "Vector2",
+		PrimaryTangentAxis = "Vector3",
+		SecondaryTangentAxis = "Vector3",
+		Force = "forbidden",
+		AngularVelocity = "forbidden",
+		MaxTorque = "forbidden",
+	},
+	VectorForce = {
+		Force = "Vector3",
+		Enabled = "boolean",
+		ApplyAtCenterOfMass = "boolean",
+		VectorVelocity = "forbidden",
+		PlaneVelocity = "forbidden",
+		AngularVelocity = "forbidden",
+		MaxForce = "forbidden",
+		MaxTorque = "forbidden",
+	},
+	AngularVelocity = {
+		AngularVelocity = "Vector3",
+		MaxTorque = "number",
+		Enabled = "boolean",
+		VectorVelocity = "forbidden",
+		PlaneVelocity = "forbidden",
+		Force = "forbidden",
+		MaxForce = "forbidden",
+	},
+}
 
 InstanceMT.__newindex = function(self, k, v)
 	if k == "Name" then
@@ -1039,28 +1095,16 @@ InstanceMT.__newindex = function(self, k, v)
 			return
 		end
 	end
-	local props = rawget(self, "_props")
-	if isBasePartClass(cls) then
-		if k == "CFrame" and type(v) == "table" and getmetatable(v) == CFrameMT then
-			props.CFrame = v
-			props.Position = newVector3(v.X, v.Y, v.Z)
-			return
-		elseif k == "Position" and type(v) == "table" and getmetatable(v) == Vector3MT then
-			props.Position = v
-			local cur = props.CFrame
-			if type(cur) == "table" and getmetatable(cur) == CFrameMT then
-				props.CFrame = mkCFrame(
-					v.X, v.Y, v.Z,
-					cur._r00, cur._r01, cur._r02,
-					cur._r10, cur._r11, cur._r12,
-					cur._r20, cur._r21, cur._r22
-				)
-			else
-				props.CFrame = mkCFrame(v.X, v.Y, v.Z, 1, 0, 0, 0, 1, 0, 0, 0, 1)
-			end
-			return
+	local cspec = constraintPropTypes[cls]
+	if cspec then
+		local expected = cspec[k]
+		if expected == "forbidden" then
+			error(string.format("%s is not a valid member of %s", tostring(k), cls), 2)
+		elseif expected ~= nil then
+			checkValueType(cls, tostring(k), v, expected)
 		end
 	end
+	local props = rawget(self, "_props")
 	props[k] = v
 end
 
@@ -1079,7 +1123,6 @@ newInstance = function(className: string, parent: any?)
 	local props = rawget(inst, "_props")
 	if isBasePartClass(className) then
 		props.CFrame = roblox.CFrame.identity
-		props.Position = newVector3(0, 0, 0)
 		-- Mesh parts in a place can omit size altogether. Match the reflected
 		-- defaults so a save does not change their geometry.
 		if className == "TrussPart" or className == "CornerWedgePart" then

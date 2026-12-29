@@ -127,11 +127,11 @@ pub fn fs_metadata_json(path: str) -> str needs { std.sys.Fs } {
             std.sys.FileKind.Symlink => "symlink",
             std.sys.FileKind.Other => "other",
         }
-        let mod_sec = st.modified.ns / 1_000_000_000i64
-        let chg_sec = st.changed.ns / 1_000_000_000i64
+        let mod_ms = st.modified.ns / 1_000_000i64
+        let chg_ms = st.changed.ns / 1_000_000i64
         let readonly = (st.mode & 0o222u16) == 0u16
         let ro_str = if readonly { "true" } else { "false" }
-        "{\"exists\":true,\"kind\":\"${kind_str}\",\"len\":${st.len},\"modifiedAt\":${mod_sec},\"createdAt\":${chg_sec},\"accessedAt\":${mod_sec},\"permissions\":{\"readOnly\":${ro_str}}}"
+        "{\"exists\":true,\"kind\":\"${kind_str}\",\"len\":${st.len},\"modifiedAt\":${mod_ms},\"createdAt\":${chg_ms},\"accessedAt\":${mod_ms},\"permissions\":{\"readOnly\":${ro_str}}}"
     } catch {
         std.sys.IoError { .. } => "{\"exists\":false}",
     }
