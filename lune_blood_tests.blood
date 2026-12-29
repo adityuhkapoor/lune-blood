@@ -614,3 +614,25 @@ test "http11 request parse and response format" {
     assert !ws_resp_s.contains("Content-Length:")
     assert !ws_resp_s.contains("Connection: close")
 }
+
+test "unfused vector fp rounding matches across interpreter and jit" {
+    provide { LuauBridge } {
+        let probe = "local V, cross = vector.create, vector.cross\nlocal q = {0.99668645672725398, -0.074669636284154711, 0.031623910817085071, 0.0063624412214514925}\nlocal v = V(0.5, -0.4, 0)\nlocal drop = V(0, -0.43732106178215746, 0)\nlocal function bits(x) return string.format('%08x', buffer.readu32(buffer.fromstring(string.pack('<f', x)), 0)) end\nlocal function rot(qq, vv) local p = V(qq[2], qq[3], qq[4]); local t = 2 * cross(p, vv); return vv + qq[1] * t + cross(p, t) end\nlocal f = rot(q, v) - drop\nlocal p = V(q[2], q[3], q[4]); local t = 2 * cross(p, v); local inl = v + q[1] * t + cross(p, t) - drop\nassert(bits(inl.Z) == '3ce0517d', 'inline=' .. bits(inl.Z))\nassert(bits(f.Z) == '3ce0517d', 'func=' .. bits(f.Z))\n"
+        let h = LuauBridge.buf_create()
+        let crc = LuauBridge.compile_source(probe, 2i32, 1i32, 0i32, h)
+        assert crc == 0i32
+        let len = LuauBridge.buf_len(h)
+        let bc = std.bytes.Bytes.zeroed(len)
+        if len > 0u64 {
+            let _ = LuauBridge.buf_copy(h, mut bc.slice_mut(0u64, len))
+        }
+        LuauBridge.buf_destroy(h)
+        let bc_vec = bc.into_vec()
+        let empty_args = Vec.new<str>()
+        let packed = pack_args(empty_args)
+        let rc_vm = LuauBridge.run_script("=fp_probe", "", bc_vec, packed, 4u32)
+        assert rc_vm == 0i32
+        let rc_jit = LuauBridge.run_script("=fp_probe", "", bc_vec, packed, 5u32)
+        assert rc_jit == 0i32
+    }
+}
