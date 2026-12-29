@@ -503,9 +503,14 @@ roblox.CFrame = {
 -- ---------------------------------------------------------------------------
 local Color3MT = {}
 Color3MT.__type = "Color3"
+local _c3f32 = buffer.create(4)
+local function f32(n: number): number
+	buffer.writef32(_c3f32, 0, n)
+	return buffer.readf32(_c3f32, 0)
+end
 
 local function newColor3(r: number?, g: number?, b: number?)
-	return setmetatable({ R = r or 0, G = g or 0, B = b or 0 }, Color3MT)
+	return setmetatable({ R = f32(r or 0), G = f32(g or 0), B = f32(b or 0) }, Color3MT)
 end
 
 Color3MT.__index = function(self, k)

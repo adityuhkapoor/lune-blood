@@ -196,6 +196,43 @@ check(order[3] == "defer", "task.defer runs before timed wait resumes")
 check(order[4] == "spawn-after-wait", "task.wait resumes spawned coroutine")
 check(cancelledRan == false, "task.cancel prevents delayed task")
 
+-- 12. Parity: writable _G, loadstring, luau.load env metatable, Color3 f32 precision, fs symlinks
+_G.__lb_parity_test = 123
+check(_G.__lb_parity_test == 123, "_G is writable")
+_G.__lb_parity_test = nil
+
+local lsFn, lsErr = loadstring("return 40 + 2", "@ls_ok")
+check(type(lsFn) == "function" and lsErr == nil and lsFn() == 42, "global loadstring compiles and runs")
+local badFn, badErr = loadstring("return (", "@ls_bad")
+check(badFn == nil and type(badErr) == "string", "global loadstring returns nil, err on syntax error")
+check(type(collectgarbage("count")) == "number" and collectgarbage("count") > 0, "global collectgarbage('count') returns heap KB")
+
+local mtEnv = setmetatable({ custom = 7 }, { __index = getfenv(1) })
+local envFn = luau.load("local t = {}; table.insert(t, custom); return t[1]", {
+	debugName = "env_mt",
+	environment = mtEnv,
+	injectGlobals = false,
+})
+check(envFn() == 7, "luau.load with injectGlobals=false preserves environment metatable")
+
+local c3 = roblox.Color3.fromRGB(10, 120, 240)
+local c3buf = buffer.create(12)
+buffer.writef32(c3buf, 0, c3.R)
+buffer.writef32(c3buf, 4, c3.G)
+buffer.writef32(c3buf, 8, c3.B)
+check(c3.R == buffer.readf32(c3buf, 0) and c3.G == buffer.readf32(c3buf, 4) and c3.B == buffer.readf32(c3buf, 8), "Color3 stores exact f32 components")
+
+if process.os ~= "windows" then
+	local symRoot = "/tmp/lune_blood_symlink_test_" .. tostring(math.floor(os.clock() * 1000000))
+	fs.writeDir(symRoot .. "/real_dir")
+	fs.writeFile(symRoot .. "/real_dir/a.txt", "ok")
+	process.exec("ln", { "-s", symRoot .. "/real_dir", symRoot .. "/link_dir" })
+	process.exec("ln", { "-s", symRoot .. "/real_dir/a.txt", symRoot .. "/link_file" })
+	check(fs.isDir(symRoot .. "/link_dir") == true, "fs.isDir follows symlinks to dirs")
+	check(fs.isFile(symRoot .. "/link_file") == true, "fs.isFile follows symlinks to files")
+	fs.removeDir(symRoot)
+end
+
 print(string.format("lune-blood integration tests: %d passed, %d failed", passed, failed))
 if failed > 0 then
 	process.exit(1)

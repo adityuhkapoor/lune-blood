@@ -2178,26 +2178,88 @@ static int l_luau_load(lua_State* L) {
     }
 
     if (has_env) {
-        // Create sandboxed environment table backed by global fallback if injectGlobals is true
-        lua_newtable(L);
-        lua_getfield(L, 2, "environment");
-        lua_pushnil(L);
-        while (lua_next(L, -2) != 0) {
-            lua_pushvalue(L, -2);
-            lua_insert(L, -2);
-            lua_rawset(L, -5);
-        }
-        lua_pop(L, 1);
-        if (inject_globals) {
+        if (!inject_globals) {
+            // Preserve the caller's environment table directly (keeping any metatable & live mutations)
+            lua_getfield(L, 2, "environment");
+            lua_setfenv(L, -2);
+        } else {
+            // Create sandboxed environment table backed by global fallback if injectGlobals is true
+            lua_newtable(L);
+            lua_getfield(L, 2, "environment");
+            lua_pushnil(L);
+            while (lua_next(L, -2) != 0) {
+                lua_pushvalue(L, -2);
+                lua_insert(L, -2);
+                lua_rawset(L, -5);
+            }
+            lua_pop(L, 1);
             lua_newtable(L);
             lua_pushvalue(L, LUA_GLOBALSINDEX);
             lua_setfield(L, -2, "__index");
             lua_setmetatable(L, -2);
+            lua_setfenv(L, -2);
         }
-        lua_setfenv(L, -2);
     }
 
     if (codegen && luau_codegen_supported()) {
+        luau_codegen_compile(L, -1);
+    }
+    return 1;
+}
+
+static int l_collectgarbage(lua_State* L) {
+    const char* opt = luaL_optstring(L, 1, "collect");
+    if (strcmp(opt, "count") == 0) {
+        int kb = lua_gc(L, LUA_GCCOUNT, 0);
+        int b = lua_gc(L, LUA_GCCOUNTB, 0);
+        lua_pushnumber(L, static_cast<double>(kb) + static_cast<double>(b) / 1024.0);
+        return 1;
+    } else if (strcmp(opt, "collect") == 0) {
+        lua_gc(L, LUA_GCCOLLECT, 0);
+        lua_pushnumber(L, 0);
+        return 1;
+    } else if (strcmp(opt, "step") == 0) {
+        int step = luaL_optinteger(L, 2, 0);
+        int res = lua_gc(L, LUA_GCSTEP, step);
+        lua_pushboolean(L, res);
+        return 1;
+    } else if (strcmp(opt, "stop") == 0) {
+        lua_gc(L, LUA_GCSTOP, 0);
+        lua_pushnumber(L, 0);
+        return 1;
+    } else if (strcmp(opt, "restart") == 0) {
+        lua_gc(L, LUA_GCRESTART, 0);
+        lua_pushnumber(L, 0);
+        return 1;
+    }
+    luaL_argerror(L, 1, "invalid collectgarbage option");
+    return 0;
+}
+
+static int l_loadstring(lua_State* L) {
+    size_t len = 0;
+    const char* src = luaL_checklstring(L, 1, &len);
+    const char* chunk_arg = luaL_optstring(L, 2, "loadstring");
+    std::string chunk = chunk_arg;
+    if (chunk.empty() || (chunk[0] != '@' && chunk[0] != '=')) {
+        chunk = "=" + chunk;
+    }
+    auto* ctx = get_ctx(L);
+    std::string bc = compile_with_cache(ctx, src, len, 2, 1, 0);
+    if (!bc.empty() && static_cast<uint8_t>(bc[0]) == 0) {
+        lua_pushnil(L);
+        lua_pushlstring(L, bc.data() + 1, bc.size() - 1);
+        return 2;
+    }
+    int status = luau_load(L, chunk.c_str(), bc.data(), bc.size(), 0);
+    if (status != 0) {
+        lua_pushnil(L);
+        lua_insert(L, -2);
+        return 2;
+    }
+    lua_pushvalue(L, LUA_GLOBALSINDEX);
+    lua_setfenv(L, -2);
+    if (ctx && ctx->jit_enabled && luau_codegen_supported()) {
         luau_codegen_compile(L, -1);
     }
     return 1;
@@ -4570,6 +4632,10 @@ int32_t lb_run_script(
     lua_setglobal(L, "tick");
     lua_pushcfunction(L, l_version, "version");
     lua_setglobal(L, "version");
+    lua_pushcfunction(L, l_loadstring, "loadstring");
+    lua_setglobal(L, "loadstring");
+    lua_pushcfunction(L, l_collectgarbage, "collectgarbage");
+    lua_setglobal(L, "collectgarbage");
     lua_pushcfunction(L, l_trigger_fallback, "__lb_trigger_fallback");
     lua_setglobal(L, "__lb_trigger_fallback");
 
@@ -4580,6 +4646,11 @@ int32_t lb_run_script(
     // Freeze standard library tables & enable safeenv so Luau FASTCALL + ARM64/x86-64
     // native CodeGen inline math.*, bit32.*, buffer.*, vector.*, table.* at full speed.
     luaL_sandbox(L);
+
+    // Keep `_G` writable (luaL_sandbox freezes all existing global tables).
+    lua_getglobal(L, "_G");
+    lua_setreadonly(L, -1, 0);
+    lua_pop(L, 1);
 
     // Load bytecode or compile source
     std::string chunk(reinterpret_cast<const char*>(chunk_name), chunk_name_len);

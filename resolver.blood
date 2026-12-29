@@ -20,7 +20,8 @@ priv fn is_abs_path(p: str) -> bool {
 
 priv fn is_regular_file(p: str) -> bool needs { std.sys.Fs } {
     try {
-        let st = std.sys.Fs.stat(p)?
+        let resolved = try { std.sys.Fs.resolve(p)? } catch { std.sys.IoError { .. } => p.clone() }
+        let st = std.sys.Fs.stat(resolved)?
         st.kind == std.sys.FileKind.File
     } catch {
         std.sys.IoError { .. } => false,
@@ -29,7 +30,8 @@ priv fn is_regular_file(p: str) -> bool needs { std.sys.Fs } {
 
 priv fn is_directory(p: str) -> bool needs { std.sys.Fs } {
     try {
-        let st = std.sys.Fs.stat(p)?
+        let resolved = try { std.sys.Fs.resolve(p)? } catch { std.sys.IoError { .. } => p.clone() }
+        let st = std.sys.Fs.stat(resolved)?
         st.kind == std.sys.FileKind.Dir
     } catch {
         std.sys.IoError { .. } => false,
