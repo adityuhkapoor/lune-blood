@@ -22,6 +22,14 @@ if(LUNE_BLOOD_NATIVE_OPT)
     endif()
 endif()
 
+# Match upstream Luau/Roblox separate float multiply-add rounding across both the
+# C++ interpreter/compiler constant-folding paths and native codegen.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    add_compile_options(-ffp-contract=off)
+elseif(MSVC)
+    add_compile_options(/fp:precise)
+endif()
+
 if(WIN32)
     add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
 endif()

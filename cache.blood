@@ -4,7 +4,7 @@ namespace lune_blood
 // Keyed on (format_version, opt_level, debug_level, source_bytes) so unchanged
 // modules never pay Luau AST parse + bytecode compile cost across runs.
 
-const CACHE_PREFIX: str = "lune-blood-bc-v2-luau0751\0"
+const CACHE_PREFIX: str = "lune-blood-bc-v3-luau0751-nofma\0"
 
 pub fn cache_enabled() -> bool needs { std.sys.Env } {
     match std.sys.Env.var("LUNE_BLOOD_NO_CACHE") {

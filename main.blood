@@ -169,12 +169,19 @@ priv fn pack_args(args: [str]) -> Vec<u8> {
     out.into_vec()
 }
 
+priv fn env_flag_disabled(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v == "0" || v == "false" || v == "FALSE",
+        .None => false,
+    }
+}
+
 priv fn jit_enabled(cli_no_jit: bool) -> bool needs { std.sys.Env } {
     if cli_no_jit { return false }
-    match std.sys.Env.var("LUNE_BLOOD_JIT") {
-        .Some(v) => !(v == "0" || v == "false" || v == "FALSE"),
-        .None => true,
+    if env_flag_disabled("LUNE_BLOOD_JIT") || env_flag_disabled("LUNE_LUAU_JIT") {
+        return false
     }
+    true
 }
 
 priv fn compile_or_cached_in(src: [u8], use_cache: bool, cdir: str) -> (Vec<u8>, bool)
