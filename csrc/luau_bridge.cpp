@@ -483,7 +483,7 @@ static int l_trigger_fallback(lua_State* L) {
     return 0;
 }
 
-static const char* const kDisabledBuiltins[] = { "typeof", nullptr };
+static const char* const kDisabledBuiltins[] = { "typeof", "type", nullptr };
 
 static std::string compile_with_cache(RuntimeCtx* ctx, const char* src, size_t len, int opt, int dbg, int cov) {
     bool can_cache = ctx && ctx->cache_enabled && cov == 0;
@@ -4562,6 +4562,51 @@ static int l_warn(lua_State* L) {
     return 0;
 }
 
+static bool is_roblox_userdata_type(const char* t, size_t len) {
+    switch (len) {
+        case 3: return memcmp(t, "Ray", 3) == 0;
+        case 4: return memcmp(t, "UDim", 4) == 0 || memcmp(t, "Font", 4) == 0 || memcmp(t, "Rect", 4) == 0 || memcmp(t, "Enum", 4) == 0;
+        case 5: return memcmp(t, "UDim2", 5) == 0 || memcmp(t, "Enums", 5) == 0;
+        case 6: return memcmp(t, "CFrame", 6) == 0 || memcmp(t, "Color3", 6) == 0;
+        case 7: return memcmp(t, "Vector2", 7) == 0 || memcmp(t, "Vector3", 7) == 0 || memcmp(t, "Region3", 7) == 0;
+        case 8: return memcmp(t, "Instance", 8) == 0 || memcmp(t, "EnumItem", 8) == 0;
+        case 10: return memcmp(t, "BrickColor", 10) == 0;
+        case 11: return memcmp(t, "NumberRange", 11) == 0;
+        case 12: return memcmp(t, "Vector2int16", 12) == 0 || memcmp(t, "Vector3int16", 12) == 0;
+        case 13: return memcmp(t, "ColorSequence", 13) == 0 || memcmp(t, "RaycastParams", 13) == 0;
+        case 14: return memcmp(t, "NumberSequence", 14) == 0;
+        case 18: return memcmp(t, "PhysicalProperties", 18) == 0;
+        case 21: return memcmp(t, "ColorSequenceKeypoint", 21) == 0;
+        case 22: return memcmp(t, "NumberSequenceKeypoint", 22) == 0;
+        default: return false;
+    }
+}
+
+int lb_rawtype_lua(lua_State* L) {
+    luaL_checkany(L, 1);
+    lua_pushstring(L, luaL_typename(L, 1));
+    return 1;
+}
+
+static int l_type(lua_State* L) {
+    luaL_checkany(L, 1);
+    if (lua_type(L, 1) == LUA_TTABLE && lua_getmetatable(L, 1)) {
+        lua_getfield(L, -1, "__type");
+        if (lua_isstring(L, -1)) {
+            size_t len = 0;
+            const char* tn = lua_tolstring(L, -1, &len);
+            if (is_roblox_userdata_type(tn, len)) {
+                lua_pop(L, 2);
+                lua_pushliteral(L, "userdata");
+                return 1;
+            }
+        }
+        lua_pop(L, 2);
+    }
+    lua_pushstring(L, luaL_typename(L, 1));
+    return 1;
+}
+
 static int l_typeof(lua_State* L) {
     luaL_checkany(L, 1);
     if (lua_getmetatable(L, 1)) {
@@ -4697,6 +4742,8 @@ int32_t lb_run_script(
     lua_setglobal(L, "require");
     lua_pushcfunction(L, l_warn, "warn");
     lua_setglobal(L, "warn");
+    lua_pushcfunction(L, l_type, "type");
+    lua_setglobal(L, "type");
     lua_pushcfunction(L, l_typeof, "typeof");
     lua_setglobal(L, "typeof");
     lua_pushcfunction(L, l_tick, "tick");
@@ -5257,6 +5304,774 @@ bool rbxb_push_value(
 }
 
 } // namespace
+
+static std::string xml_decode_entities(const char* s, size_t len) {
+    if (len >= 12 && memcmp(s, "<![CDATA[", 9) == 0 && len >= 12 && memcmp(s + len - 3, "]]>", 3) == 0) {
+        return std::string(s + 9, len - 12);
+    }
+    std::string out;
+    out.reserve(len);
+    size_t i = 0;
+    while (i < len) {
+        if (s[i] == '&') {
+            const char* semi = static_cast<const char*>(memchr(s + i + 1, ';', std::min<size_t>(16, len - i - 1)));
+            if (semi) {
+                size_t elen = static_cast<size_t>(semi - (s + i + 1));
+                const char* ent = s + i + 1;
+                if (elen == 2 && memcmp(ent, "lt", 2) == 0) { out.push_back('<'); i += 4; continue; }
+                if (elen == 2 && memcmp(ent, "gt", 2) == 0) { out.push_back('>'); i += 4; continue; }
+                if (elen == 3 && memcmp(ent, "amp", 3) == 0) { out.push_back('&'); i += 5; continue; }
+                if (elen == 4 && memcmp(ent, "quot", 4) == 0) { out.push_back('"'); i += 6; continue; }
+                if (elen == 4 && memcmp(ent, "apos", 4) == 0) { out.push_back('\''); i += 6; continue; }
+                if (elen >= 2 && ent[0] == '#') {
+                    unsigned long cp = 0;
+                    if (ent[1] == 'x' || ent[1] == 'X') {
+                        cp = strtoul(std::string(ent + 2, elen - 2).c_str(), nullptr, 16);
+                    } else {
+                        cp = strtoul(std::string(ent + 1, elen - 1).c_str(), nullptr, 10);
+                    }
+                    if (cp < 0x80) {
+                        out.push_back(static_cast<char>(cp));
+                    } else if (cp < 0x800) {
+                        out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    } else if (cp < 0x10000) {
+                        out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    } else if (cp < 0x110000) {
+                        out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+                        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                    }
+                    i += elen + 2;
+                    continue;
+                }
+            }
+        }
+        out.push_back(s[i++]);
+    }
+    return out;
+}
+
+static std::string xml_get_attr(const char* tag, size_t len, const char* attr) {
+    size_t alen = strlen(attr);
+    size_t i = 0;
+    while (i + alen + 2 < len) {
+        if ((i == 0 || isspace(static_cast<unsigned char>(tag[i - 1]))) &&
+            memcmp(tag + i, attr, alen) == 0 && tag[i + alen] == '=') {
+            char q = tag[i + alen + 1];
+            if (q == '"' || q == '\'') {
+                size_t start = i + alen + 2;
+                const char* end = static_cast<const char*>(memchr(tag + start, q, len - start));
+                if (end) return xml_decode_entities(tag + start, static_cast<size_t>(end - (tag + start)));
+            }
+        }
+        i++;
+    }
+    return "";
+}
+
+static std::string xml_b64_decode(const char* s, size_t len) {
+    static const int8_t kTab[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    };
+    std::string out;
+    out.reserve((len * 3) / 4);
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c == '=') break;
+        int8_t v = kTab[c];
+        if (v < 0) continue;
+        acc = (acc << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<char>((acc >> bits) & 0xFFu));
+        }
+    }
+    return out;
+}
+
+static bool xml_child_text(const char* body, size_t len, const char* child_tag, std::string& out) {
+    std::string open = std::string("<") + child_tag;
+    std::string close = std::string("</") + child_tag + ">";
+    size_t pos = 0;
+    while (pos < len) {
+        const char* lt = static_cast<const char*>(memchr(body + pos, '<', len - pos));
+        if (!lt) break;
+        size_t off = static_cast<size_t>(lt - body);
+        if (off + open.size() < len && memcmp(body + off, open.c_str(), open.size()) == 0) {
+            char next = body[off + open.size()];
+            if (next == '>') {
+                size_t vstart = off + open.size() + 1;
+                const char* end = strstr(body + vstart, close.c_str());
+                // Bound search within len
+                if (end && len >= close.size() && static_cast<size_t>(end - body) <= len - close.size()) {
+                    out = xml_decode_entities(body + vstart, static_cast<size_t>(end - (body + vstart)));
+                    return true;
+                }
+                return false;
+            } else if (next == '/' && off + open.size() + 1 < len && body[off + open.size() + 1] == '>') {
+                out.clear();
+                return true;
+            }
+        }
+        pos = off + 1;
+    }
+    return false;
+}
+
+static double xml_child_num(const char* body, size_t len, const char* child_tag, double fallback = 0.0) {
+    std::string t;
+    if (!xml_child_text(body, len, child_tag, t) || t.empty()) return fallback;
+    char* end = nullptr;
+    double v = strtod(t.c_str(), &end);
+    return (end != t.c_str()) ? v : fallback;
+}
+
+static void xml_orient_matrix(uint8_t oid, float m[9]) {
+    static const float nx[6] = { 1, 0, 0, -1, 0, 0 };
+    static const float ny[6] = { 0, 1, 0, 0, -1, 0 };
+    static const float nz[6] = { 0, 0, 1, 0, 0, -1 };
+    if (oid >= 1 && oid <= 36) {
+        int idx = oid - 1;
+        int ri = idx / 6;
+        int ui = idx % 6;
+        float rx = nx[ri], ry = ny[ri], rz = nz[ri];
+        float ux = nx[ui], uy = ny[ui], uz = nz[ui];
+        float zx = ry * uz - rz * uy;
+        float zy = rz * ux - rx * uz;
+        float zz = rx * uy - ry * ux;
+        m[0] = rx; m[1] = ux; m[2] = zx;
+        m[3] = ry; m[4] = uy; m[5] = zy;
+        m[6] = rz; m[7] = uz; m[8] = zz;
+    } else {
+        m[0] = 1; m[1] = 0; m[2] = 0;
+        m[3] = 0; m[4] = 1; m[5] = 0;
+        m[6] = 0; m[7] = 0; m[8] = 1;
+    }
+}
+
+static void xml_set_wire_type(lua_State* L, int inst_idx, const std::string& pname, int tag) {
+    lua_pushliteral(L, "_wireTypes");
+    lua_rawget(L, inst_idx);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        lua_createtable(L, 0, 4);
+        lua_pushliteral(L, "_wireTypes");
+        lua_pushvalue(L, -2);
+        lua_rawset(L, inst_idx);
+    }
+    lua_pushlstring(L, pname.data(), pname.size());
+    lua_pushinteger(L, tag);
+    lua_rawset(L, -3);
+    lua_pop(L, 1);
+}
+
+static void xml_parse_attributes_blob(lua_State* L, int inst_idx, int ctors_idx, const std::string& blob) {
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(blob.data());
+    size_t n = blob.size();
+    if (n < 4) return;
+    uint32_t count = rbxb_u32(b);
+    size_t pos = 4;
+    lua_pushliteral(L, "_attrs");
+    lua_rawget(L, inst_idx);
+    int attrs_idx = lua_gettop(L);
+    for (uint32_t a = 0; a < count; ++a) {
+        if (pos + 4 > n) break;
+        uint32_t klen = rbxb_u32(b + pos);
+        pos += 4;
+        if (pos + klen + 1 > n) break;
+        std::string key(reinterpret_cast<const char*>(b + pos), klen);
+        pos += klen;
+        uint8_t tid = b[pos++];
+        bool pushed = false;
+        if (tid == 0x02) {
+            if (pos + 4 > n) break;
+            uint32_t vlen = rbxb_u32(b + pos); pos += 4;
+            if (pos + vlen > n) break;
+            lua_pushlstring(L, reinterpret_cast<const char*>(b + pos), vlen);
+            pos += vlen;
+            pushed = true;
+        } else if (tid == 0x03) {
+            if (pos + 1 > n) break;
+            lua_pushboolean(L, b[pos++] != 0);
+            pushed = true;
+        } else if (tid == 0x05) {
+            if (pos + 4 > n) break;
+            lua_pushnumber(L, static_cast<double>(rbxb_f32(b + pos)));
+            pos += 4;
+            pushed = true;
+        } else if (tid == 0x06) {
+            if (pos + 8 > n) break;
+            lua_pushnumber(L, rbxb_f64(b + pos));
+            pos += 8;
+            pushed = true;
+        } else if (tid == 0x09) {
+            if (pos + 8 > n) break;
+            lua_getfield(L, ctors_idx, "newUDim");
+            lua_pushnumber(L, rbxb_f32(b + pos));
+            lua_pushinteger(L, rbxb_i32(b + pos + 4));
+            pos += 8;
+            lua_call(L, 2, 1);
+            pushed = true;
+        } else if (tid == 0x0A) {
+            if (pos + 16 > n) break;
+            lua_getfield(L, ctors_idx, "newUDim2");
+            lua_pushnumber(L, rbxb_f32(b + pos));
+            lua_pushinteger(L, rbxb_i32(b + pos + 4));
+            lua_pushnumber(L, rbxb_f32(b + pos + 8));
+            lua_pushinteger(L, rbxb_i32(b + pos + 12));
+            pos += 16;
+            lua_call(L, 4, 1);
+            pushed = true;
+        } else if (tid == 0x0E) {
+            if (pos + 4 > n) break;
+            lua_getfield(L, ctors_idx, "newBrickColor");
+            lua_pushinteger(L, rbxb_u32(b + pos));
+            pos += 4;
+            lua_call(L, 1, 1);
+            pushed = true;
+        } else if (tid == 0x0F) {
+            if (pos + 12 > n) break;
+            lua_getfield(L, ctors_idx, "newColor3");
+            lua_pushnumber(L, rbxb_f32(b + pos));
+            lua_pushnumber(L, rbxb_f32(b + pos + 4));
+            lua_pushnumber(L, rbxb_f32(b + pos + 8));
+            pos += 12;
+            lua_call(L, 3, 1);
+            pushed = true;
+        } else if (tid == 0x10) {
+            if (pos + 8 > n) break;
+            lua_getfield(L, ctors_idx, "newVector2");
+            lua_pushnumber(L, rbxb_f32(b + pos));
+            lua_pushnumber(L, rbxb_f32(b + pos + 4));
+            pos += 8;
+            lua_call(L, 2, 1);
+            pushed = true;
+        } else if (tid == 0x11) {
+            if (pos + 12 > n) break;
+            lua_getfield(L, ctors_idx, "newVector3");
+            lua_pushnumber(L, rbxb_f32(b + pos));
+            lua_pushnumber(L, rbxb_f32(b + pos + 4));
+            lua_pushnumber(L, rbxb_f32(b + pos + 8));
+            pos += 12;
+            lua_call(L, 3, 1);
+            pushed = true;
+        } else if (tid == 0x14) {
+            if (pos + 13 > n) break;
+            float x = rbxb_f32(b + pos), y = rbxb_f32(b + pos + 4), z = rbxb_f32(b + pos + 8);
+            uint8_t oid = b[pos + 12];
+            pos += 13;
+            float m[9];
+            if (oid == 0) {
+                if (pos + 36 > n) break;
+                for (int k = 0; k < 9; ++k) m[k] = rbxb_f32(b + pos + k * 4);
+                pos += 36;
+            } else {
+                xml_orient_matrix(oid, m);
+            }
+            lua_getfield(L, ctors_idx, "mkCFrame");
+            lua_pushnumber(L, x); lua_pushnumber(L, y); lua_pushnumber(L, z);
+            for (int k = 0; k < 9; ++k) lua_pushnumber(L, m[k]);
+            lua_call(L, 12, 1);
+            pushed = true;
+        } else if (tid == 0x15) {
+            if (pos + 4 > n) break;
+            uint32_t elen = rbxb_u32(b + pos); pos += 4;
+            if (pos + elen + 4 > n) break;
+            std::string ename(reinterpret_cast<const char*>(b + pos), elen);
+            pos += elen;
+            uint32_t eval = rbxb_u32(b + pos); pos += 4;
+            lua_getfield(L, ctors_idx, "Enum");
+            lua_getfield(L, -1, ename.c_str());
+            lua_getfield(L, -1, "GetEnumItems");
+            lua_pushvalue(L, -2);
+            lua_call(L, 1, 1);
+            bool found = false;
+            int nitems = lua_objlen(L, -1);
+            for (int ei = 1; ei <= nitems; ++ei) {
+                lua_rawgeti(L, -1, ei);
+                lua_getfield(L, -1, "Value");
+                if (lua_isnumber(L, -1) && static_cast<uint32_t>(lua_tonumber(L, -1)) == eval) {
+                    lua_pop(L, 1);
+                    lua_replace(L, -4);
+                    lua_pop(L, 2);
+                    found = true;
+                    break;
+                }
+                lua_pop(L, 2);
+            }
+            if (!found) {
+                lua_pop(L, 3);
+                lua_pushinteger(L, eval);
+            }
+            pushed = true;
+        } else if (tid == 0x17) {
+            if (pos + 4 > n) break;
+            uint32_t kc = rbxb_u32(b + pos); pos += 4;
+            if (pos + kc * 12 > n) break;
+            lua_getfield(L, ctors_idx, "newNumberSequence");
+            lua_createtable(L, static_cast<int>(kc), 0);
+            lua_getfield(L, ctors_idx, "newNSK");
+            for (uint32_t k = 0; k < kc; ++k) {
+                float env = rbxb_f32(b + pos);
+                float t = rbxb_f32(b + pos + 4);
+                float v = rbxb_f32(b + pos + 8);
+                pos += 12;
+                lua_pushvalue(L, -1);
+                lua_pushnumber(L, t); lua_pushnumber(L, v); lua_pushnumber(L, env);
+                lua_call(L, 3, 1);
+                lua_rawseti(L, -3, static_cast<int>(k + 1));
+            }
+            lua_pop(L, 1);
+            lua_call(L, 1, 1);
+            pushed = true;
+        } else if (tid == 0x19) {
+            if (pos + 4 > n) break;
+            uint32_t kc = rbxb_u32(b + pos); pos += 4;
+            if (pos + kc * 20 > n) break;
+            lua_getfield(L, ctors_idx, "newColorSequence");
+            lua_createtable(L, static_cast<int>(kc), 0);
+            lua_getfield(L, ctors_idx, "newCSK");
+            lua_getfield(L, ctors_idx, "newColor3");
+            for (uint32_t k = 0; k < kc; ++k) {
+                float t = rbxb_f32(b + pos + 4);
+                float r = rbxb_f32(b + pos + 8);
+                float g = rbxb_f32(b + pos + 12);
+                float bl = rbxb_f32(b + pos + 16);
+                pos += 20;
+                lua_pushvalue(L, -2);
+                lua_pushnumber(L, t);
+                lua_pushvalue(L, -3);
+                lua_pushnumber(L, r); lua_pushnumber(L, g); lua_pushnumber(L, bl);
+                lua_call(L, 3, 1);
+                lua_call(L, 2, 1);
+                lua_rawseti(L, -4, static_cast<int>(k + 1));
+            }
+            lua_pop(L, 2);
+            lua_call(L, 1, 1);
+            pushed = true;
+        } else if (tid == 0x1B) {
+            if (pos + 8 > n) break;
+            lua_getfield(L, ctors_idx, "newNumberRange");
+            lua_pushnumber(L, rbxb_f32(b + pos));
+            lua_pushnumber(L, rbxb_f32(b + pos + 4));
+            pos += 8;
+            lua_call(L, 2, 1);
+            pushed = true;
+        } else if (tid == 0x1C) {
+            if (pos + 16 > n) break;
+            lua_getfield(L, ctors_idx, "newRect");
+            lua_pushnumber(L, rbxb_f32(b + pos));
+            lua_pushnumber(L, rbxb_f32(b + pos + 4));
+            lua_pushnumber(L, rbxb_f32(b + pos + 8));
+            lua_pushnumber(L, rbxb_f32(b + pos + 12));
+            pos += 16;
+            lua_call(L, 4, 1);
+            pushed = true;
+        } else {
+            break;
+        }
+        if (pushed) {
+            lua_setfield(L, attrs_idx, key.c_str());
+        }
+    }
+    lua_pop(L, 1);
+}
+
+int lb_rbxlx_deserialize_lua(lua_State* L) {
+    size_t xml_len = 0;
+    const char* xml = luaL_checklstring(L, 1, &xml_len);
+    bool as_place = lua_toboolean(L, 2) != 0;
+    luaL_checktype(L, 3, LUA_TTABLE);
+    int ctors_idx = 3;
+
+    lua_createtable(L, 16, 0);
+    int roots_idx = lua_gettop(L);
+    int root_n = 0;
+
+    lua_newtable(L);
+    int ref_map_idx = lua_gettop(L); // referent string -> Instance
+
+    lua_getfield(L, ctors_idx, "newInstance");
+    int new_inst_idx = lua_gettop(L);
+    lua_getfield(L, ctors_idx, "setParent");
+    int set_parent_idx = lua_gettop(L);
+
+    struct PendingRef { int inst_ref; std::string prop; std::string target; };
+    std::vector<PendingRef> pending_refs;
+    std::vector<int> stack; // Lua registry refs for active Items
+
+    bool in_props = false;
+    size_t pos = 0;
+    while (pos < xml_len) {
+        const char* lt_ptr = static_cast<const char*>(memchr(xml + pos, '<', xml_len - pos));
+        if (!lt_ptr) break;
+        size_t lt = static_cast<size_t>(lt_ptr - xml);
+        // Handle XML comments and CDATA outside tags
+        if (lt + 4 <= xml_len && memcmp(xml + lt, "<!--", 4) == 0) {
+            const char* end = strstr(xml + lt + 4, "-->");
+            pos = end ? static_cast<size_t>(end - xml) + 3 : xml_len;
+            continue;
+        }
+        if (lt + 2 <= xml_len && memcmp(xml + lt, "<?", 2) == 0) {
+            const char* end = strstr(xml + lt + 2, "?>");
+            pos = end ? static_cast<size_t>(end - xml) + 2 : xml_len;
+            continue;
+        }
+        if (lt + 9 <= xml_len && memcmp(xml + lt, "<![CDATA[", 9) == 0) {
+            const char* end = strstr(xml + lt + 9, "]]>");
+            pos = end ? static_cast<size_t>(end - xml) + 3 : xml_len;
+            continue;
+        }
+        const char* gt_ptr = static_cast<const char*>(memchr(xml + lt + 1, '>', xml_len - lt - 1));
+        if (!gt_ptr) break;
+        size_t gt = static_cast<size_t>(gt_ptr - xml);
+        const char* tag_s = xml + lt + 1;
+        size_t tag_len = gt - (lt + 1);
+        pos = gt + 1;
+        if (tag_len == 0) continue;
+
+        bool self_closing = (tag_s[tag_len - 1] == '/');
+        if (self_closing) tag_len--;
+
+        size_t name_len = 0;
+        while (name_len < tag_len && !isspace(static_cast<unsigned char>(tag_s[name_len]))) name_len++;
+        std::string tname(tag_s, name_len);
+
+        if (tname == "Item") {
+            std::string cls = xml_get_attr(tag_s, tag_len, "class");
+            if (cls.empty()) cls = "Folder";
+            std::string ref = xml_get_attr(tag_s, tag_len, "referent");
+            lua_pushvalue(L, new_inst_idx);
+            lua_pushlstring(L, cls.data(), cls.size());
+            lua_call(L, 1, 1);
+            int inst_abs = lua_gettop(L);
+            if (!ref.empty()) {
+                lua_pushvalue(L, inst_abs);
+                lua_setfield(L, ref_map_idx, ref.c_str());
+            }
+            if (!stack.empty()) {
+                lua_pushvalue(L, set_parent_idx);
+                lua_pushvalue(L, inst_abs);
+                lua_rawgeti(L, LUA_REGISTRYINDEX, stack.back());
+                lua_call(L, 2, 0);
+            } else {
+                lua_pushvalue(L, inst_abs);
+                lua_rawseti(L, roots_idx, ++root_n);
+            }
+            if (!self_closing) {
+                int r = lua_ref(L, inst_abs);
+                stack.push_back(r);
+            }
+            lua_pop(L, 1);
+            continue;
+        }
+        if (tname == "/Item") {
+            if (!stack.empty()) {
+                lua_unref(L, stack.back());
+                stack.pop_back();
+            }
+            in_props = false;
+            continue;
+        }
+        if (tname == "Properties") {
+            if (!self_closing) in_props = true;
+            continue;
+        }
+        if (tname == "/Properties") {
+            in_props = false;
+            continue;
+        }
+        if (!in_props || stack.empty()) continue;
+
+        std::string pname = xml_get_attr(tag_s, tag_len, "name");
+        const char* body_ptr = xml + pos;
+        size_t body_len = 0;
+        if (!self_closing) {
+            std::string close_tag = "</" + tname + ">";
+            const char* cptr = body_ptr;
+            size_t rem = xml_len - pos;
+            while (rem >= close_tag.size()) {
+                const char* found = static_cast<const char*>(memchr(cptr, '<', rem));
+                if (!found) break;
+                size_t foff = static_cast<size_t>(found - xml);
+                if (foff + 9 <= xml_len && memcmp(found, "<![CDATA[", 9) == 0) {
+                    const char* ce = strstr(found + 9, "]]>");
+                    if (!ce) break;
+                    cptr = ce + 3;
+                    rem = xml_len - static_cast<size_t>(cptr - xml);
+                    continue;
+                }
+                if (static_cast<size_t>(xml_len - foff) >= close_tag.size() &&
+                    memcmp(found, close_tag.c_str(), close_tag.size()) == 0) {
+                    body_len = static_cast<size_t>(found - body_ptr);
+                    pos = foff + close_tag.size();
+                    break;
+                }
+                cptr = found + 1;
+                rem = xml_len - static_cast<size_t>(cptr - xml);
+            }
+        }
+        if (pname.empty()) continue;
+
+        lua_rawgeti(L, LUA_REGISTRYINDEX, stack.back());
+        int inst_abs = lua_gettop(L);
+
+        if (pname == "Name") {
+            std::string val = xml_decode_entities(body_ptr, body_len);
+            lua_pushlstring(L, val.data(), val.size());
+            lua_setfield(L, inst_abs, "_name");
+            lua_pop(L, 1);
+            continue;
+        }
+        if (tname == "BinaryString") {
+            std::string raw = xml_b64_decode(body_ptr, body_len);
+            if (pname == "AttributesSerialize") {
+                if (!raw.empty()) xml_parse_attributes_blob(L, inst_abs, ctors_idx, raw);
+            } else if (pname == "Tags") {
+                if (!raw.empty()) {
+                    lua_pushliteral(L, "_tags");
+                    lua_rawget(L, inst_abs);
+                    size_t ts = 0;
+                    while (ts <= raw.size()) {
+                        size_t nul = raw.find('\0', ts);
+                        std::string tg = (nul == std::string::npos) ? raw.substr(ts) : raw.substr(ts, nul - ts);
+                        if (!tg.empty()) {
+                            lua_pushboolean(L, 1);
+                            lua_setfield(L, -2, tg.c_str());
+                        }
+                        if (nul == std::string::npos) break;
+                        ts = nul + 1;
+                    }
+                    lua_pop(L, 1);
+                }
+            } else {
+                lua_pushliteral(L, "_props");
+                lua_rawget(L, inst_abs);
+                lua_pushlstring(L, raw.data(), raw.size());
+                lua_setfield(L, -2, pname.c_str());
+                lua_pop(L, 1);
+            }
+            lua_pop(L, 1);
+            continue;
+        }
+        if (tname == "Ref") {
+            std::string target = xml_decode_entities(body_ptr, body_len);
+            if (!target.empty() && target != "null") {
+                lua_pushvalue(L, inst_abs);
+                int iref = lua_ref(L, -1);
+                pending_refs.push_back(PendingRef{ iref, pname, target });
+            }
+            lua_pop(L, 1);
+            continue;
+        }
+
+        // Map wire aliases to match rbxl_binary.blood
+        std::string prop_key = pname;
+        if (pname == "Color3uint8") prop_key = "Color";
+        else if (pname == "size") prop_key = "Size";
+
+        bool has_val = false;
+        if (tname == "string" || tname == "ProtectedString" || tname == "SharedString") {
+            std::string val = xml_decode_entities(body_ptr, body_len);
+            lua_pushlstring(L, val.data(), val.size());
+            has_val = true;
+        } else if (tname == "bool") {
+            std::string val = xml_decode_entities(body_ptr, body_len);
+            lua_pushboolean(L, val == "true");
+            has_val = true;
+        } else if (tname == "int") {
+            std::string val = xml_decode_entities(body_ptr, body_len);
+            lua_pushnumber(L, static_cast<double>(strtol(val.c_str(), nullptr, 10)));
+            xml_set_wire_type(L, inst_abs, prop_key, RBXB_I32);
+            has_val = true;
+        } else if (tname == "int64") {
+            std::string val = xml_decode_entities(body_ptr, body_len);
+            lua_pushnumber(L, static_cast<double>(strtoll(val.c_str(), nullptr, 10)));
+            xml_set_wire_type(L, inst_abs, prop_key, RBXB_I64);
+            has_val = true;
+        } else if (tname == "float") {
+            std::string val = xml_decode_entities(body_ptr, body_len);
+            lua_pushnumber(L, static_cast<double>(strtof(val.c_str(), nullptr)));
+            xml_set_wire_type(L, inst_abs, prop_key, RBXB_F32);
+            has_val = true;
+        } else if (tname == "double") {
+            std::string val = xml_decode_entities(body_ptr, body_len);
+            lua_pushnumber(L, strtod(val.c_str(), nullptr));
+            xml_set_wire_type(L, inst_abs, prop_key, RBXB_F64);
+            has_val = true;
+        } else if (tname == "token") {
+            std::string val = xml_decode_entities(body_ptr, body_len);
+            unsigned long tv = strtoul(val.c_str(), nullptr, 10);
+            xml_set_wire_type(L, inst_abs, prop_key, RBXB_ENUM);
+            if (prop_key == "Material" && tv <= 0x7fffffffUL) {
+                lua_getfield(L, ctors_idx, "materialById");
+                lua_rawgeti(L, -1, static_cast<int>(tv));
+                lua_remove(L, -2);
+                if (lua_isnil(L, -1)) {
+                    lua_pop(L, 1);
+                    lua_pushnumber(L, static_cast<double>(tv));
+                }
+            } else {
+                lua_pushnumber(L, static_cast<double>(tv));
+            }
+            has_val = true;
+        } else if (tname == "Color3uint8") {
+            std::string val = xml_decode_entities(body_ptr, body_len);
+            unsigned long c = strtoul(val.c_str(), nullptr, 10);
+            lua_getfield(L, ctors_idx, "newColor3");
+            lua_pushnumber(L, static_cast<double>((c >> 16) & 0xFFu) / 255.0);
+            lua_pushnumber(L, static_cast<double>((c >> 8) & 0xFFu) / 255.0);
+            lua_pushnumber(L, static_cast<double>(c & 0xFFu) / 255.0);
+            lua_call(L, 3, 1);
+            has_val = true;
+        } else if (tname == "Color3") {
+            double r, g, b;
+            std::string tmp;
+            if (xml_child_text(body_ptr, body_len, "R", tmp)) {
+                r = strtod(tmp.c_str(), nullptr);
+                g = xml_child_num(body_ptr, body_len, "G");
+                b = xml_child_num(body_ptr, body_len, "B");
+            } else {
+                std::string val = xml_decode_entities(body_ptr, body_len);
+                unsigned long c = strtoul(val.c_str(), nullptr, 10);
+                r = static_cast<double>((c >> 16) & 0xFFu) / 255.0;
+                g = static_cast<double>((c >> 8) & 0xFFu) / 255.0;
+                b = static_cast<double>(c & 0xFFu) / 255.0;
+            }
+            lua_getfield(L, ctors_idx, "newColor3");
+            lua_pushnumber(L, r); lua_pushnumber(L, g); lua_pushnumber(L, b);
+            lua_call(L, 3, 1);
+            has_val = true;
+        } else if (tname == "Vector2") {
+            lua_getfield(L, ctors_idx, "newVector2");
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "X"));
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "Y"));
+            lua_call(L, 2, 1);
+            has_val = true;
+        } else if (tname == "Vector3") {
+            lua_getfield(L, ctors_idx, "newVector3");
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "X"));
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "Y"));
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "Z"));
+            lua_call(L, 3, 1);
+            has_val = true;
+        } else if (tname == "CoordinateFrame") {
+            lua_getfield(L, ctors_idx, "mkCFrame");
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "X"));
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "Y"));
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "Z"));
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "R00", 1.0));
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "R01"));
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "R02"));
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "R10"));
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "R11", 1.0));
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "R12"));
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "R20"));
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "R21"));
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "R22", 1.0));
+            lua_call(L, 12, 1);
+            has_val = true;
+        } else if (tname == "Content") {
+            std::string uri;
+            if ((xml_child_text(body_ptr, body_len, "url", uri) || xml_child_text(body_ptr, body_len, "uri", uri)) && !uri.empty()) {
+                lua_pushlstring(L, uri.data(), uri.size());
+                xml_set_wire_type(L, inst_abs, prop_key, RBXB_CONTENT_URI);
+            } else {
+                lua_pushliteral(L, "");
+                xml_set_wire_type(L, inst_abs, prop_key, RBXB_CONTENT_NONE);
+            }
+            has_val = true;
+        } else if (tname == "UDim") {
+            lua_getfield(L, ctors_idx, "newUDim");
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "S"));
+            lua_pushinteger(L, static_cast<int>(xml_child_num(body_ptr, body_len, "O")));
+            lua_call(L, 2, 1);
+            has_val = true;
+        } else if (tname == "UDim2") {
+            lua_getfield(L, ctors_idx, "newUDim2");
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "XS"));
+            lua_pushinteger(L, static_cast<int>(xml_child_num(body_ptr, body_len, "XO")));
+            lua_pushnumber(L, xml_child_num(body_ptr, body_len, "YS"));
+            lua_pushinteger(L, static_cast<int>(xml_child_num(body_ptr, body_len, "YO")));
+            lua_call(L, 4, 1);
+            has_val = true;
+        }
+
+        if (has_val) {
+            lua_pushliteral(L, "_props");
+            lua_rawget(L, inst_abs);
+            lua_pushlstring(L, prop_key.data(), prop_key.size());
+            lua_pushvalue(L, -3);
+            lua_rawset(L, -3);
+            if (prop_key == "CFrame" && tname == "CoordinateFrame") {
+                int val_idx = lua_gettop(L) - 1;
+                lua_getfield(L, ctors_idx, "newVector3");
+                lua_getfield(L, val_idx, "X");
+                lua_getfield(L, val_idx, "Y");
+                lua_getfield(L, val_idx, "Z");
+                lua_call(L, 3, 1);
+                lua_setfield(L, -2, "Position");
+            }
+            lua_pop(L, 2); // _props, val
+        }
+        lua_pop(L, 1); // inst
+    }
+
+    for (int r : stack) lua_unref(L, r);
+    for (const auto& pr : pending_refs) {
+        lua_getfield(L, ref_map_idx, pr.target.c_str());
+        if (!lua_isnil(L, -1)) {
+            lua_rawgeti(L, LUA_REGISTRYINDEX, pr.inst_ref);
+            lua_pushliteral(L, "_props");
+            lua_rawget(L, -1);
+            lua_pushvalue(L, -3);
+            lua_setfield(L, -2, pr.prop.c_str());
+            lua_pop(L, 2);
+        }
+        lua_pop(L, 1);
+        lua_unref(L, pr.inst_ref);
+    }
+
+    if (as_place) {
+        lua_getfield(L, ctors_idx, "newInstance");
+        lua_pushliteral(L, "DataModel");
+        lua_call(L, 1, 1);
+        int dm_idx = lua_gettop(L);
+        lua_pushliteral(L, "DataModel");
+        lua_setfield(L, dm_idx, "_name");
+        for (int r = 1; r <= root_n; ++r) {
+            lua_pushvalue(L, set_parent_idx);
+            lua_rawgeti(L, roots_idx, r);
+            lua_pushvalue(L, dm_idx);
+            lua_call(L, 2, 0);
+        }
+        return 1;
+    }
+    lua_pushvalue(L, roots_idx);
+    return 1;
+}
 
 int lb_rbxl_deserialize_lua(lua_State* L) {
     size_t in_len = 0;

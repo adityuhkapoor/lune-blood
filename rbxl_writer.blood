@@ -627,6 +627,20 @@ priv fn rw_encode_attributes_blob(
     out.into_vec()
 }
 
+priv fn rw_str_lt(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let al = ab.len()
+    let bl = bb.len()
+    let mn = if al < bl { al } else { bl }
+    let i: u64 = 0u64
+    while i < mn {
+        if ab[i] != bb[i] { return ab[i] < bb[i] }
+        i = i + 1u64
+    }
+    al < bl
+}
+
 pub fn rbxl_serialize_binary_with_mode(req: [u8], compress_mode: u8) -> Vec<u8> fails { std.Malformed } {
     if req.len() < 29u64 {
         fail std.Malformed { at: 0u64 }
@@ -784,14 +798,41 @@ pub fn rbxl_serialize_binary_with_mode(req: [u8], compress_mode: u8) -> Vec<u8> 
     out.push_u32_le(inst_count.to_u32())
     out.push_u64_le(0u64)
 
+    // Sort classes alphabetically by ClassName for deterministic class_id assignment.
+    let class_order = Vec.with_capacity<u64>(classes.len())
+    let co_i: u64 = 0u64
+    while co_i < classes.len() {
+        class_order.push(co_i)
+        co_i = co_i + 1u64
+    }
+    let si_sort: u64 = 1u64
+    while si_sort < class_order.len() {
+        let key_idx = class_order[si_sort]
+        let key_name = strs[classes[key_idx].name_id.to_u64()]
+        let sj = si_sort
+        while sj > 0u64 {
+            let prev_idx = class_order[sj - 1u64]
+            let prev_name = strs[classes[prev_idx].name_id.to_u64()]
+            if rw_str_lt(key_name, prev_name) {
+                class_order[sj] = prev_idx
+                sj = sj - 1u64
+            } else {
+                break
+            }
+        }
+        class_order[sj] = key_idx
+        si_sort = si_sort + 1u64
+    }
+
     // Emit INST chunks (referent == inst_idx, monotonic so deltas are compact)
-    let ci: u64 = 0u64
-    while ci < classes.len() {
+    let out_ci: u64 = 0u64
+    while out_ci < class_order.len() {
+        let ci = class_order[out_ci]
         let cname = strs[classes[ci].name_id.to_u64()]
         let cnt = classes[ci].inst_indices.len()
         let is_svc = is_place && classes[ci].has_root
         let payload = std.bytes.Bytes.with_capacity(16u64 + cname.len() + cnt * 5u64)
-        payload.push_u32_le(ci.to_u32())
+        payload.push_u32_le(out_ci.to_u32())
         payload.push_u32_le(cname.len().to_u32())
         payload.push_str(cname)
         payload.push_byte(if is_svc { 1u8 } else { 0u8 })
@@ -816,19 +857,20 @@ pub fn rbxl_serialize_binary_with_mode(req: [u8], compress_mode: u8) -> Vec<u8> 
             }
         }
         rw_push_chunk(mut out, "INST", payload.view_of(), compress_mode)
-        ci = ci + 1u64
+        out_ci = out_ci + 1u64
     }
 
     // Emit PROP chunks per class
-    ci = 0u64
-    while ci < classes.len() {
+    out_ci = 0u64
+    while out_ci < class_order.len() {
+        let ci = class_order[out_ci]
         let cnt = classes[ci].inst_indices.len()
         let is_bp = classes[ci].is_basepart
         let has_cf = classes[ci].has_cframe
 
         // Name property (always emitted)
         let name_p = std.bytes.Bytes.with_capacity(16u64 + cnt * 16u64)
-        name_p.push_u32_le(ci.to_u32())
+        name_p.push_u32_le(out_ci.to_u32())
         name_p.push_u32_le(4u32)
         name_p.push_str("Name")
         name_p.push_byte(0x01u8)
@@ -880,7 +922,7 @@ pub fn rbxl_serialize_binary_with_mode(req: [u8], compress_mode: u8) -> Vec<u8> 
             }
 
             let pp = std.bytes.Bytes.with_capacity(16u64 + out_name.len() + cnt * 16u64)
-            pp.push_u32_le(ci.to_u32())
+            pp.push_u32_le(out_ci.to_u32())
             pp.push_u32_le(out_name.len().to_u32())
             pp.push_str(out_name)
             pp.push_byte(out_tid)
@@ -1343,7 +1385,7 @@ pub fn rbxl_serialize_binary_with_mode(req: [u8], compress_mode: u8) -> Vec<u8> 
         }
         if any_tags {
             let tp = std.bytes.Bytes.with_capacity(16u64 + cnt * 16u64)
-            tp.push_u32_le(ci.to_u32())
+            tp.push_u32_le(out_ci.to_u32())
             tp.push_u32_le(4u32)
             tp.push_str("Tags")
             tp.push_byte(0x01u8)
@@ -1375,7 +1417,7 @@ pub fn rbxl_serialize_binary_with_mode(req: [u8], compress_mode: u8) -> Vec<u8> 
         }
         if any_attrs {
             let ap = std.bytes.Bytes.with_capacity(32u64 + cnt * 32u64)
-            ap.push_u32_le(ci.to_u32())
+            ap.push_u32_le(out_ci.to_u32())
             ap.push_u32_le(19u32)
             ap.push_str("AttributesSerialize")
             ap.push_byte(0x01u8)
@@ -1390,7 +1432,7 @@ pub fn rbxl_serialize_binary_with_mode(req: [u8], compress_mode: u8) -> Vec<u8> 
             rw_push_chunk(mut out, "PROP", ap.view_of(), compress_mode)
         }
 
-        ci = ci + 1u64
+        out_ci = out_ci + 1u64
     }
 
     // Emit PRNT chunk
