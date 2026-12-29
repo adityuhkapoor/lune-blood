@@ -859,7 +859,13 @@ pub fn rbxl_serialize_binary_with_mode(req: [u8], compress_mode: u8) -> Vec<u8> 
                 bi = bi + 1u64
                 continue
             }
-            let out_name = if is_bp && pname == "Color" { "Color3uint8" } else { pname }
+            let out_name = if is_bp && pname == "Color" {
+                "Color3uint8"
+            } else if is_bp && pname == "Size" {
+                "size"
+            } else {
+                pname
+            }
 
             // Map each local instance index -> entry index (-1 if absent)
             let slot_entry = Vec.with_capacity<i64>(cnt)
