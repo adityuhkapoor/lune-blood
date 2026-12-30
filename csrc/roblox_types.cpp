@@ -1164,7 +1164,16 @@ function roblox.getReflectionDatabase()
 	return {
 		Version = "1.0",
 		GetClassNames = function() return { "Instance", "DataModel", "Workspace", "Folder", "Model", "Part", "MeshPart", "Script", "LocalScript", "ModuleScript" } end,
-		GetClass = function(_, name) return { Name = name, Superclass = "Instance", Properties = {}, Tags = {} } end,
+		GetClass = function(_, name)
+			if type(name) ~= "string" then
+				return nil
+			end
+			if name == "Instance" or name == "Object" then
+				return { Name = name, Superclass = nil, Properties = {}, Tags = {} }
+			end
+			local chain = classAncestry(name)
+			return { Name = name, Superclass = chain[2], Properties = {}, Tags = {} }
+		end,
 		GetEnumNames = function() return {} end,
 	}
 end

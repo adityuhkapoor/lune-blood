@@ -167,6 +167,22 @@ local xml = roblox.serializeModel({ root }, true)
 local restored = roblox.deserializeModel(xml)
 check(#restored == 1 and restored[1].Name == "Root" and restored[1]:FindFirstChild("Block") ~= nil, "roblox XML model roundtrip")
 
+-- Reflection database superclass traversal must terminate (no Instance self-loop)
+local db = roblox.getReflectionDatabase()
+check(db:GetClass("Instance").Superclass == nil, "reflection Instance superclass is nil")
+check(db:GetClass("Object").Superclass == nil, "reflection Object superclass is nil")
+check(db:GetClass(nil) == nil, "reflection GetClass(nil) is nil")
+local seen = {}
+local chainLen = 0
+local cur: any = db:GetClass("TextBox")
+while cur do
+	chainLen += 1
+	check(not seen[cur.Name] and chainLen <= 16, "reflection superclass chain acyclic")
+	seen[cur.Name] = true
+	cur = if cur.Superclass then db:GetClass(cur.Superclass) else nil
+end
+check(seen["TextBox"] and seen["GuiObject"] and seen["Instance"], "reflection TextBox chain reaches Instance")
+
 -- 11. @lune/task (spawn, defer, delay, wait, cancel)
 local order = {}
 local cancelledRan = false
