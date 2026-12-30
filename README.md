@@ -1,6 +1,6 @@
 # lune-blood
 
-A high-performance standalone **Luau** runtime and CLI rebuilt in **[Blood](https://blood-lang.org) v0.0.24**, embedding the official open-source [`luau-lang/luau`](https://github.com/luau-lang/luau) VM, compiler, and native ARM64/x86-64 CodeGen JIT (`0.751`) behind a thin static C++ bridge (`libluau_bridge.a`).
+A high-performance standalone **Luau** runtime and drop-in **Lune** CLI replacement rebuilt in **[Blood](https://blood-lang.org) v0.0.26**, embedding the official open-source [`luau-lang/luau`](https://github.com/luau-lang/luau) VM, compiler, and native ARM64/x86-64 CodeGen JIT (`0.751`) behind a thin static C++ bridge (`libluau_bridge.a`).
 
 Designed for low startup latency, fast serialization/crypto/compression, persistent bytecode caching across repeated script runs, and built-in multi-core batch execution.
 
