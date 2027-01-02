@@ -1222,6 +1222,25 @@ InstanceMT.__newindex = function(self, k, v)
 		end
 	end
 	local props = rawget(self, "_props")
+	if cls == "MeshPart" then
+		if k == "MeshId" or k == "TextureID" then
+			local contentKey = if k == "MeshId" then "MeshContent" else "TextureContent"
+			props[k] = v
+			if props[contentKey] ~= nil then
+				props[contentKey] = v
+				local wire = rawget(self, "_wireTypes")
+				if wire then wire[contentKey] = nil end
+			end
+			return
+		elseif k == "MeshContent" or k == "TextureContent" then
+			local legacyKey = if k == "MeshContent" then "MeshId" else "TextureID"
+			props[k] = v
+			props[legacyKey] = if _rawtype(v) == "string" then v else ""
+			local wire = rawget(self, "_wireTypes")
+			if wire then wire[k] = nil end
+			return
+		end
+	end
 	props[k] = v
 end
 

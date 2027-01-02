@@ -6273,6 +6273,22 @@ int lb_rbxl_deserialize_lua(lua_State* L) {
                 lua_getfield(L, val_idx, "Z");
                 lua_call(L, 3, 1);
                 lua_setfield(L, -2, "Position");
+            } else if ((tag == RBXB_CONTENT_NONE || tag == RBXB_CONTENT_URI || tag == RBXB_CONTENT_REF) &&
+                       (pname == "MeshContent" || pname == "TextureContent")) {
+                // Keep legacy MeshPart MeshId/TextureID synced with hydrated Content
+                lua_pushliteral(L, "_className");
+                lua_rawget(L, inst);
+                const bool is_mp = lua_isstring(L, -1) && strcmp(lua_tostring(L, -1), "MeshPart") == 0;
+                lua_pop(L, 1);
+                if (is_mp) {
+                    const char* legacy = (pname == "MeshContent") ? "MeshId" : "TextureID";
+                    if (tag == RBXB_CONTENT_URI) {
+                        lua_pushvalue(L, inst - 1);
+                    } else {
+                        lua_pushliteral(L, "");
+                    }
+                    lua_setfield(L, -2, legacy);
+                }
             }
             lua_pop(L, 3); // _props, inst, value
         } else {
@@ -6465,7 +6481,7 @@ static bool rbxb_encode_value(
     if (lt == LUA_TSTRING) {
         size_t len = 0;
         const char* s = lua_tolstring(L, abs, &len);
-        if (wire_type == RBXB_CONTENT_NONE && len == 0) {
+        if (is_content && len == 0 && wire_type != RBXB_CONTENT_URI) {
             out_tag = RBXB_CONTENT_NONE;
             return true;
         }

@@ -319,18 +319,103 @@ do
 	local fresh = roblox.Instance.new("MeshPart")
 	fresh.MeshContent = uri
 	local single = interleaveU32({ zigzag(1) }) .. string.pack("<I4s4I4I4", 1, uri, 0, 0)
-	check(hasProp(roblox.serializeModel({ fresh }), "MeshContent", 0x22, single), "new mesh URI is a Content property")
+	local freshSaved = roblox.serializeModel({ fresh })
+	check(hasProp(freshSaved, "MeshContent", 0x22, single), "new mesh URI is a Content property")
+	local function hasPropName(blob, name)
+		local needle = string.pack("<I4", #name) .. name
+		local pos = 33
+		while pos + 15 <= #blob do
+			local kind, compressed, size, _, start = string.unpack("<c4I4I4I4", blob, pos)
+			pos = start + (if compressed > 0 then compressed else size)
+			if kind == "PROP" then
+				local payload = string.sub(blob, start, pos - 1)
+				if compressed > 0 then payload = serde.decompress("zstd", payload) end
+				if string.sub(payload, 5, 4 + #needle) == needle then return true end
+			end
+		end
+		return false
+	end
+	check(not hasPropName(freshSaved, "MeshId"), "MeshContent omits conflicting MeshId on fresh MeshPart")
 	local parts = roblox.deserializeModel(mixed)
 	check(#parts == 5 and parts[2].MeshContent == uri, "content URI decoded")
+	check(parts[2].MeshId == uri and parts[1].MeshId == "" and parts[3].MeshId == "", "MeshId synced from deserialized MeshContent")
 	check(parts[3].MeshContent == parts[5] and parts[4].MeshContent == parts[2], "content object deltas decoded")
 	local saved = roblox.serializeModel(parts)
 	check(hasProp(saved, "MeshContent", 0x22, content), "content None, URI, object and empty URI retain their wire types")
+	check(not hasPropName(saved, "MeshId"), "roundtripped MeshContent omits conflicting MeshId")
 	local again = roblox.deserializeModel(saved)
 	check(#again == 5 and again[3].MeshContent == again[5] and again[4].MeshContent == again[2], "content objects remapped after save")
 	parts[1].MeshContent = uri
 	parts[2].MeshContent = parts[4]
 	local changed = roblox.deserializeModel(roblox.serializeModel(parts))
 	check(changed[1].MeshContent == uri and changed[2].MeshContent == changed[4], "content reassigned to a different kind")
+
+	-- MeshPart TextureContent / TextureID parity and no-conflict roundtrip
+	local texUri = "rbxassetid://987654321"
+	local texContent = interleaveU32({ zigzag(1), zigzag(0) })
+		.. string.pack("<I4s4I4I4", 1, texUri, 0, 0)
+	local meshContent2 = interleaveU32({ zigzag(1), zigzag(1) })
+		.. string.pack("<I4s4s4I4I4", 2, uri, "rbxassetid://111", 0, 0)
+	local mpSeq = interleaveU32({ zigzag(0), zigzag(1) })
+	local mpPlace = string.sub(rbxl, 1, 14) .. string.pack("<I2i4i4I8", 0, 1, 2, 0)
+		.. chunk("INST", string.pack("<I4s4BI4", 0, "MeshPart", 0, 2) .. mpSeq)
+		.. chunk("PROP", propStr(0, "Name", { "TexPart", "BarePart" }))
+		.. chunk("PROP", string.pack("<I4s4B", 0, "MeshContent", 0x22) .. meshContent2)
+		.. chunk("PROP", string.pack("<I4s4B", 0, "TextureContent", 0x22) .. texContent)
+		.. chunk("PRNT", string.pack("<BI4", 0, 2) .. mpSeq .. interleaveU32({ zigzag(-1), 0 }))
+		.. "END\0" .. string.pack("<I4I4I4", 0, 0, 0)
+	local mpRoots = roblox.deserializeModel(mpPlace)
+	check(mpRoots[1].MeshId == uri and mpRoots[1].TextureID == texUri, "MeshId and TextureID synced from Content")
+	check(mpRoots[2].TextureID == "", "TextureID empty when TextureContent is None")
+	local mpSaved = roblox.serializeModel(mpRoots)
+	check(hasProp(mpSaved, "MeshContent", 0x22, meshContent2), "MeshContent preserved without conflict")
+	check(hasProp(mpSaved, "TextureContent", 0x22, texContent), "TextureContent preserved without conflict")
+	check(not hasPropName(mpSaved, "MeshId") and not hasPropName(mpSaved, "TextureID"), "neither MeshId nor TextureID emitted alongside Content")
+
+	-- Updating legacy MeshId/TextureID on a deserialized MeshPart updates *Content
+	mpRoots[1].MeshId = "rbxassetid://222"
+	mpRoots[2].MeshId = ""
+	local mutatedSaved = roblox.serializeModel(mpRoots)
+	local mutatedExpected = interleaveU32({ zigzag(1), zigzag(0) })
+		.. string.pack("<I4s4I4I4", 1, "rbxassetid://222", 0, 0)
+	check(hasProp(mutatedSaved, "MeshContent", 0x22, mutatedExpected), "MeshId write updates/clears MeshContent")
+	check(not hasPropName(mutatedSaved, "MeshId"), "MeshId write does not emit conflicting MeshId")
+
+	-- Input containing both MeshId and MeshContent emits only MeshContent
+	local conflictInput = string.sub(rbxl, 1, 14) .. string.pack("<I2i4i4I8", 0, 1, 2, 0)
+		.. chunk("INST", string.pack("<I4s4BI4", 0, "MeshPart", 0, 2) .. mpSeq)
+		.. chunk("PROP", propStr(0, "Name", { "TexPart", "BarePart" }))
+		.. chunk("PROP", propStr(0, "MeshId", { "rbxassetid://stale", "" }))
+		.. chunk("PROP", string.pack("<I4s4B", 0, "MeshContent", 0x22) .. meshContent2)
+		.. chunk("PROP", propStr(0, "TextureID", { "rbxassetid://stale_tex", "" }))
+		.. chunk("PROP", string.pack("<I4s4B", 0, "TextureContent", 0x22) .. texContent)
+		.. chunk("PRNT", string.pack("<BI4", 0, 2) .. mpSeq .. interleaveU32({ zigzag(-1), 0 }))
+		.. "END\0" .. string.pack("<I4I4I4", 0, 0, 0)
+	local conflictSaved = roblox.serializeModel(roblox.deserializeModel(conflictInput))
+	check(hasProp(conflictSaved, "MeshContent", 0x22, meshContent2), "conflicting input keeps MeshContent")
+	check(hasProp(conflictSaved, "TextureContent", 0x22, texContent), "conflicting input keeps TextureContent")
+	check(not hasPropName(conflictSaved, "MeshId") and not hasPropName(conflictSaved, "TextureID"), "conflicting input drops legacy MeshId/TextureID")
+
+	-- Mixed class: deserialized MeshContent + fresh MeshPart with MeshId set
+	local extraFresh = roblox.Instance.new("MeshPart")
+	extraFresh.Name = "LegacyFresh"
+	extraFresh.MeshId = "rbxassetid://333"
+	local blankFresh = roblox.Instance.new("MeshPart")
+	blankFresh.Name = "BlankFresh"
+	local mixedRoots = roblox.deserializeModel(mpPlace)
+	table.insert(mixedRoots, extraFresh)
+	table.insert(mixedRoots, blankFresh)
+	local mixedSaved = roblox.serializeModel(mixedRoots)
+	local mixedExpected = interleaveU32({ zigzag(1), zigzag(1), zigzag(1), zigzag(0) })
+		.. string.pack("<I4s4s4s4I4I4", 3, uri, "rbxassetid://111", "rbxassetid://333", 0, 0)
+	check(hasProp(mixedSaved, "MeshContent", 0x22, mixedExpected), "mixed MeshPart class promotes non-empty MeshId into MeshContent")
+	check(not hasPropName(mixedSaved, "MeshId"), "mixed MeshPart class omits MeshId")
+
+	-- Standalone legacy MeshPart using only MeshId keeps MeshId
+	local legacyOnly = roblox.Instance.new("MeshPart")
+	legacyOnly.MeshId = "rbxassetid://444"
+	local legacySaved = roblox.serializeModel({ legacyOnly })
+	check(hasPropName(legacySaved, "MeshId") and not hasPropName(legacySaved, "MeshContent"), "standalone MeshId-only MeshPart emits MeshId")
 end
 
 print(string.format("rbxl binary tests: %d passed, %d failed", passed, failed))
