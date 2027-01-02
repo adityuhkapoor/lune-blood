@@ -361,12 +361,17 @@ priv struct RwClass {
     class_id: u32
     name_id: u32
     is_basepart: bool
+    is_meshpart: bool
     has_root: bool
     inst_indices: Vec<u32>
     prop_names: Vec<u32>
     prop_map: Map<u32, u64>
     prop_buckets: Vec<Vec<u64>>
     has_cframe: bool
+    has_mesh_content: bool
+    has_texture_content: bool
+    mesh_id_bucket: i64
+    texture_id_bucket: i64
 }
 
 priv fn rw_numeric_as_f64(tag: u8, d: [u8], off: u64) -> f64 {
@@ -695,12 +700,17 @@ pub fn rbxl_serialize_binary_with_mode(req: [u8], compress_mode: u8) -> Vec<u8> 
                     class_id: id.to_u32(),
                     name_id: cname_id,
                     is_basepart: rw_is_basepart(cname),
+                    is_meshpart: cname == "MeshPart",
                     has_root: false,
                     inst_indices: Vec.new<u32>(),
                     prop_names: Vec.new<u32>(),
                     prop_map: Map.new<u32, u64>(),
                     prop_buckets: Vec.new<Vec<u64>>(),
                     has_cframe: false,
+                    has_mesh_content: false,
+                    has_texture_content: false,
+                    mesh_id_bucket: -1i64,
+                    texture_id_bucket: -1i64,
                 })
                 id
             }
@@ -751,6 +761,18 @@ pub fn rbxl_serialize_binary_with_mode(req: [u8], compress_mode: u8) -> Vec<u8> 
                         classes[cid].prop_names.push(pname_id)
                         classes[cid].prop_buckets.push(Vec.new<u64>())
                         new_bi
+                    }
+                }
+                if classes[cid].is_meshpart {
+                    let is_content_tag = tag == VAL_CONTENT_NONE || tag == VAL_CONTENT_URI || tag == VAL_CONTENT_REF
+                    if pname == "MeshContent" && is_content_tag {
+                        classes[cid].has_mesh_content = true
+                    } else if pname == "TextureContent" && is_content_tag {
+                        classes[cid].has_texture_content = true
+                    } else if pname == "MeshId" {
+                        classes[cid].mesh_id_bucket = bi.to_i64()
+                    } else if pname == "TextureID" {
+                        classes[cid].texture_id_bucket = bi.to_i64()
                     }
                 }
                 classes[cid].prop_buckets[bi].push(entry_idx)
@@ -866,7 +888,12 @@ pub fn rbxl_serialize_binary_with_mode(req: [u8], compress_mode: u8) -> Vec<u8> 
         let ci = class_order[out_ci]
         let cnt = classes[ci].inst_indices.len()
         let is_bp = classes[ci].is_basepart
+        let is_mp = classes[ci].is_meshpart
         let has_cf = classes[ci].has_cframe
+        let has_mc = classes[ci].has_mesh_content
+        let has_tc = classes[ci].has_texture_content
+        let mesh_id_bi = classes[ci].mesh_id_bucket
+        let texture_id_bi = classes[ci].texture_id_bucket
 
         // Name property (always emitted)
         let name_p = std.bytes.Bytes.with_capacity(16u64 + cnt * 16u64)
@@ -892,6 +919,10 @@ pub fn rbxl_serialize_binary_with_mode(req: [u8], compress_mode: u8) -> Vec<u8> 
             let pname_id = classes[ci].prop_names[bi]
             let pname = strs[pname_id.to_u64()]
             if is_bp && has_cf && pname == "Position" {
+                bi = bi + 1u64
+                continue
+            }
+            if is_mp && ((has_mc && pname == "MeshId") || (has_tc && pname == "TextureID")) {
                 bi = bi + 1u64
                 continue
             }
@@ -951,6 +982,31 @@ pub fn rbxl_serialize_binary_with_mode(req: [u8], compress_mode: u8) -> Vec<u8> 
                     j = j + 1u64
                 }
             } else if out_tid == 0x22u8 {
+                // If a MeshPart class mixes deserialized *Content with a fresh
+                // instance whose legacy *Id was explicitly set, promote non-empty
+                // legacy URI strings into absent Content slots without turning
+                // default empty strings into Content.Uri("").
+                let fallback_slot = Vec.with_capacity<i64>(cnt)
+                let fk: u64 = 0u64
+                while fk < cnt {
+                    fallback_slot.push(-1i64)
+                    fk = fk + 1u64
+                }
+                if is_mp {
+                    let fb_bi: i64 = if out_name == "MeshContent" {
+                        mesh_id_bi
+                    } else if out_name == "TextureContent" {
+                        texture_id_bi
+                    } else {
+                        -1i64
+                    }
+                    if fb_bi >= 0i64 {
+                        for fei in classes[ci].prop_buckets[fb_bi.to_u64()] {
+                            let flidx = insts[props[fei].inst_idx.to_u64()].local_idx.to_u64()
+                            fallback_slot[flidx] = fei.to_i64()
+                        }
+                    }
+                }
                 // Content has one discriminator per instance followed by two
                 // dense payload streams. Only object references are delta-coded.
                 let kinds = Vec.with_capacity<u32>(cnt)
@@ -971,6 +1027,15 @@ pub fn rbxl_serialize_binary_with_mode(req: [u8], compress_mode: u8) -> Vec<u8> 
                             let r = rw_i32_le(d, e.val_off)
                             refs.push(rw_zigzag_u32(r - prev_ref))
                             prev_ref = r
+                        }
+                    } else {
+                        let fe = fallback_slot[j]
+                        if fe >= 0i64 {
+                            let fe_rec = props[fe.to_u64()]
+                            if fe_rec.tag == VAL_STR_RAW && rw_u32_le(d, fe_rec.val_off) > 0u32 {
+                                kind = 1i32
+                                uris.push(fe_rec.val_off)
+                            }
                         }
                     }
                     kinds.push(rw_zigzag_u32(kind))
